@@ -1,11 +1,15 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { appendFileSync, mkdirSync, readdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FOLDER, METRIC, type Aggregate } from "../src/aggregate.ts";
+import { JSON_FORMAT } from "../src/batch.ts";
+import { Deduper } from "../src/dedupe.ts";
+import * as files from "../src/files.ts";
 import { runJob } from "../src/jobs.ts";
 import { Store } from "../src/store.ts";
+import { WalWriter } from "../src/wal.ts";
 import { DAY_MS, HOUR_MS, windowStart, type Level } from "../src/window.ts";
-import { ingest, openStore, tempDir, type Sample } from "./helpers.ts";
+import { ingest, openStore, tempDir, toJson, type Sample } from "./helpers.ts";
 
 const T = Date.parse("2026-03-10T14:20:00Z");
 const DAY = windowStart("day", T);
@@ -148,6 +152,64 @@ describe("durability", () => {
     await store.checkpoint();
     await store.checkpoint();
     expect(store.aggregate("a/b", METRIC, "day", DAY).sum).toBe(11);
+  });
+
+  test("samples accepted after a new WAL fails to open survive the retry and a restart", async () => {
+    const dir = tempDir();
+    const store = openStore({ dir });
+    ingest(store, [{ name: "a/b", value: 5, timestamp: T }]);
+    const fsync = spyOn(files, "fsyncDirectory").mockImplementation(() => { // Fails once the new WAL exists.
+      if (readdirSync(dir).filter((f) => f.startsWith("wal-")).length > 1) throw new Error("EIO");
+    });
+    await expect(store.checkpoint()).rejects.toThrow("EIO");
+    fsync.mockRestore();
+    ingest(store, [{ name: "a/b", value: 6, timestamp: T }]);
+    await store.checkpoint();
+    expect(store.aggregate("a/b", METRIC, "day", DAY).sum).toBe(11);
+    expect(openStore({ dir }).aggregate("a/b", METRIC, "day", DAY).sum).toBe(11);
+  });
+
+  test("a logged batch that today's validation would reject doesn't block startup", async () => {
+    const dir = tempDir();
+    const body = toJson([{ name: "noslash", value: 1, timestamp: T }, { name: "a/b", value: 5, timestamp: T }]);
+    const wal = new WalWriter(join(dir, "wal-1.log"));
+    wal.append(body, JSON_FORMAT, Deduper.hash(body), T);
+    await wal.close();
+    expect(openStore({ dir }).aggregate("a/b", METRIC, "day", DAY).sum).toBe(5);
+  });
+});
+
+describe("data directory", () => {
+  test("a lost manifest stops startup instead of deleting every segment", async () => {
+    const dir = tempDir();
+    const store = openStore({ dir });
+    ingest(store, [{ name: "a/b", value: 5, timestamp: T }]);
+    await store.checkpoint();
+    const manifest = readFileSync(join(dir, "manifest.json"));
+    unlinkSync(join(dir, "manifest.json"));
+    expect(() => openStore({ dir })).toThrow("manifest.json is missing");
+    writeFileSync(join(dir, "manifest.json"), manifest);
+    expect(openStore({ dir }).aggregate("a/b", METRIC, "day", DAY).sum).toBe(5);
+  });
+
+  test("cleanup deletes the service's own leftovers and nothing else", () => {
+    const dir = tempDir();
+    openStore({ dir });
+    const others = ["firmware.bin", "notes.tmp", "video.seg"];
+    const leftovers = [`hour-${DAY}-99.seg`, "dedupe-99.bin", "manifest.json.tmp"];
+    for (const file of [...others, ...leftovers]) writeFileSync(join(dir, file), "x");
+    openStore({ dir });
+    const left = readdirSync(dir);
+    expect(left).toEqual(expect.arrayContaining(others));
+    for (const file of leftovers) expect(left).not.toContain(file);
+  });
+
+  test("a manifest from a newer version is refused", () => {
+    const dir = tempDir();
+    openStore({ dir });
+    const path = join(dir, "manifest.json");
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), version: 2 }));
+    expect(() => openStore({ dir })).toThrow("version 2");
   });
 });
 

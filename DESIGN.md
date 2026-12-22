@@ -16,6 +16,8 @@ GET /stats, /top <- memory + files       hour files -> day files -> month files
 
 **Durability and retries.** Each batch reaches the OS via the WAL before it is acknowledged, so a process crash loses nothing. Fsync runs every second, so power loss costs about a second. A 64-bit hash of the raw payload is remembered across restarts for a retry window, and a repeat within it is not counted. The window is timed by the server's clock from when the batch arrived, not by the samples' timestamps. It lasts at least 1 hour, usually 1-2 hours, and up to about 3 when traffic is sparse, because the hourly rotation waits for the next request.
 
+**Data directory.** `manifest.json` lists the live files, and replacing it atomically commits a checkpoint or merge. At startup, files with the service's own names that it doesn't list are crash leftovers and are deleted; other files are left alone. If the manifest is missing but segments exist, the server refuses to start.
+
 | Complexity | Time | Memory |
 |---|---|---|
 | Ingest, S samples with M distinct names, depth D | O(S + M x D) | O(active nodes since last checkpoint) |
@@ -33,3 +35,18 @@ GET /stats, /top <- memory + files       hour files -> day files -> month files
 **Next step.** Cap retry-check memory with a `MAX_DEDUPE_HASHES` limit, like `MAX_NODES` (default 2^22, about 128 MB for both hash sets). Reaching it rotates the sets early, so under load the retry window shrinks instead of memory running out; each early rotation is counted and logged. Rejected: a minimum batch size (refuses small clients and doesn't bound memory), not deduplicating when full (silent double counts), and a Bloom filter (a false positive drops a new batch).
 
 **Open question.** Must retries older than the retry window be recognized? Without changing the request contract, the only lever is keeping hashes longer. Each extra hour costs about 6-12 MB at 100 batches/s. Keeping them forever means about 3 billion hashes a year at 100 batches/s, on disk, and 128-bit hashes, since 64-bit ones would have about a 1 in 4 chance of a collision in the first year.
+
+## Code map
+
+| File | Owns |
+|---|---|
+| `server.ts`, `http.ts`, `lock.ts` | Settings and background timers; routes and request parsing; one server per directory |
+| `store.ts` | Coordinates ingest, queries, checkpoints and merges |
+| `batch.ts`, `names.ts` | Request formats and validation |
+| `memtable.ts`, `segment.ts`, `wal.ts`, `dedupe.ts` | In-memory tree, sorted files, log, retry check. Tuned for speed, so benchmark any change |
+| `catalog.ts`, `manifest.ts`, `layout.ts` | Which files are live and which a query needs; the manifest; file names |
+| `compaction.ts`, `hot-windows.ts` | Which files to merge next (no I/O); which windows to compact early |
+| `top.ts`, `window.ts`, `aggregate.ts` | Ranking; window levels; the stored aggregate |
+| `jobs.ts`, `worker.ts`, `worker-pool.ts` | Checkpoint and merge jobs, run in worker threads |
+
+**To extend it.** A coarser window level, such as a year, is an entry in `LEVELS` and `BOUNDS` in `window.ts`; queries, rollups, the API and `/status` follow, and existing data rolls up into it. Raise `VERSION` in `manifest.ts` with it, so an older server refuses the directory. A route is an entry in `ROUTES` in `http.ts`. A new stored statistic touches `aggregate.ts`, `memtable.ts` and the row format in `segment.ts`; these are deliberately not generic, because they are the hot path.
