@@ -36,7 +36,8 @@ class HashSet {
 
 /**
  * Remembers payload hashes so a retried batch isn't counted twice.
- * Two generations rotate hourly, so each hash is kept for one to two hours
+ * Two generations rotate hourly, so each hash is kept for one to two hours with steady
+ * traffic, up to about three when traffic is sparse,
  * and expiry means dropping a whole set.
  */
 export class Deduper {
