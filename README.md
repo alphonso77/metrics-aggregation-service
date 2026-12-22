@@ -1,0 +1,57 @@
+# Metrics Aggregation Service
+
+Accepts metric samples and reports min, max, sum, average and top-N by hour, day or month, for metrics and folders. See [DESIGN.md](DESIGN.md) for how it works.
+
+## Run
+
+Needs [Bun](https://bun.sh) 1.5 or later (`npm i -g bun`). The service has no runtime dependencies.
+
+```sh
+bun run start     # http://127.0.0.1:3000, data in ./data
+bun run sample    # in another terminal: sends demo data and prints some queries
+```
+
+## API
+
+**`POST /samples`** takes one sample or an array. The whole batch is accepted or rejected.
+
+```sh
+curl localhost:3000/samples -d '[{"name":"api/checkout/latency-ms","value":12.5,"timestamp":"2026-12-21T10:00:00Z"}]'
+# {"accepted":1,"duplicate":false}
+```
+
+For less parsing work, send `Content-Type: application/x-metrics-batch`; the layout is documented in `src/batch.ts`, and `encodeBinary` there produces it.
+
+**`GET /stats`** needs `window=hour|day|month` and either `metric=` or `folder=`.
+**`GET /top`** needs `window`; `folder` (default: whole namespace) and `n` (default 10, max 1000) are optional.
+Both accept `at`, any moment inside the window (default: now).
+
+```sh
+curl 'localhost:3000/stats?folder=api&window=day&at=2026-12-21'
+curl 'localhost:3000/top?folder=api&window=month&n=5'
+```
+
+**`GET /status`** returns counters, file totals and memory use.
+
+## Test
+
+```sh
+bun install       # dev-only: types for the type checker
+bun run test
+bun run typecheck
+bun run bench                                  # 100k/s, then a 500k/s burst, over 1M names
+bun run bench -- --names 10000000 --wal off    # other options are listed in scripts/bench.ts
+```
+
+The benchmark starts its own server on a temporary directory and checks the final totals.
+
+## Settings (environment variables)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT`, `HOST` | `3000`, `127.0.0.1` | Listen address |
+| `DATA_DIR` | `data` | Storage directory |
+| `WAL_SYNC_MS` | `1000` | Fsync interval: the most data a power loss can cost |
+| `MAX_WAL_BYTES`, `MAX_NODES` | 512 MB, 2,000,000 | Checkpoint when either is reached |
+| `HOT_FILES`, `HOT_QUERIES` | `16`, `20` | Compact a window early after this many queries in a minute that each read more than this many files |
+| `WAL` | on | `off` disables all persistence; for benchmarks only |
