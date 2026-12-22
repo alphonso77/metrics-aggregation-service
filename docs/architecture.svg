@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 -16 1212 768" width="1212" height="768" role="img" aria-label="Writes pass the retry check, decoder and log before reaching the in-memory tables. Queries read those tables plus the segment files the catalog selects. Timers start checkpoint and merge jobs on worker threads, and the catalog makes their output live by replacing manifest.json."><style>
+.zone{stroke-dasharray:4 4}.box{stroke-width:1.2}.box.b{stroke-dasharray:5 4}.store{stroke-width:1.6}
+.z,.t{font:600 14px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif}.s,.l{font:400 13px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif}.s.f{font:400 12.5px ui-monospace,Menlo,Consolas,monospace}.c{font:700 16px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
+.halo{paint-order:stroke;stroke-width:5px}.a{fill:none;stroke-width:1.8}.a.b{stroke-width:1.5;stroke-dasharray:5 4}
+.bg{fill:#ffffff}
+.zone{fill:#f1f3f7;stroke:#bcc4d1}
+.box{fill:#ffffff;stroke:#bcc4d1}
+.box.new{fill:#fff3b8}
+.box.w{fill:#fcece5;stroke:#b4471f}
+.box.r{fill:#e6f1fa;stroke:#1f6aa5}
+.box.b{fill:#f1f3f7;stroke:#5a6475}
+.store{fill:#ffffff;stroke:#1b2230}
+.pill{fill:#ffffff;stroke:#5a6475}
+.z,.s{fill:#535d6e}
+.t,.l,.c.b{fill:#1b2230}
+.halo{stroke:#ffffff}
+.c.w,.h.w{fill:#b4471f}.a.w{stroke:#b4471f}
+.c.r,.h.r{fill:#1f6aa5}.a.r{stroke:#1f6aa5}
+.h.b{fill:#5a6475}.a.b{stroke:#5a6475}
+@media (prefers-color-scheme:dark){
+.bg{fill:#12161d}
+.zone{fill:#191f29;stroke:#465062}
+.box{fill:#212936;stroke:#465062}
+.box.new{fill:#4a4218}
+.box.w{fill:#3a251d;stroke:#f0875c}
+.box.r{fill:#1a2f42;stroke:#6cb2ea}
+.box.b{fill:#191f29;stroke:#a3adbd}
+.store{fill:#212936;stroke:#e3e7ee}
+.pill{fill:#12161d;stroke:#a3adbd}
+.z,.s{fill:#a3adbd}
+.t,.l,.c.b{fill:#e3e7ee}
+.halo{stroke:#12161d}
+.c.w,.h.w{fill:#f0875c}.a.w{stroke:#f0875c}
+.c.r,.h.r{fill:#6cb2ea}.a.r{stroke:#6cb2ea}
+.h.b{fill:#a3adbd}.a.b{stroke:#a3adbd}
+}
+</style>
+<rect class="bg" x="-16" y="-16" width="1212" height="768" rx="8"/>
+<defs><marker id="A-w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="h w" d="M0,0 L10,5 L0,10 z"/></marker><marker id="A-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="h r" d="M0,0 L10,5 L0,10 z"/></marker><marker id="A-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="h b" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+<rect class="zone" x="145" y="20" width="665" height="520" rx="8"/><text class="z" x="161" y="46">Main thread: store.ts coordinates every step</text>
+<rect class="zone" x="145" y="570" width="665" height="158" rx="8"/><text class="z" x="161" y="596">Worker threads: one per job type</text>
+<rect class="zone" x="862" y="20" width="308" height="708" rx="8"/><text class="z" x="878" y="46">Data directory</text>
+<rect class="box " x="5" y="80" width="100" height="292" rx="6"/><text class="t" x="55.0" y="231" text-anchor="middle">Clients</text>
+<rect class="box new" x="165" y="80" width="115" height="292" rx="6"/><text class="t" x="222.5" y="206" text-anchor="middle">HTTP</text><text class="s f" x="222.5" y="222" text-anchor="middle">http.ts</text><text class="s" x="222.5" y="240" text-anchor="middle">routes, parsing,</text><text class="s" x="222.5" y="256" text-anchor="middle">error replies</text>
+<rect class="box " x="305" y="80" width="150" height="56" rx="6"/><text class="t" x="380.0" y="104" text-anchor="middle">Retry check</text><text class="s f" x="380.0" y="122" text-anchor="middle">dedupe.ts</text>
+<rect class="box " x="490" y="80" width="130" height="56" rx="6"/><text class="t" x="555.0" y="104" text-anchor="middle">Decode, validate</text><text class="s f" x="555.0" y="122" text-anchor="middle">batch.ts</text>
+<rect class="box " x="665" y="80" width="125" height="56" rx="6"/><text class="t" x="727.5" y="104" text-anchor="middle">Append to log</text><text class="s f" x="727.5" y="122" text-anchor="middle">wal.ts</text>
+<rect class="box " x="305" y="200" width="150" height="56" rx="6"/><text class="t" x="380.0" y="224" text-anchor="middle">Active tables</text><text class="s f" x="380.0" y="242" text-anchor="middle">memtable.ts</text>
+<rect class="box " x="490" y="200" width="130" height="56" rx="6"/><text class="t" x="555.0" y="224" text-anchor="middle">Frozen tables</text><text class="s" x="555.0" y="242" text-anchor="middle">mid-checkpoint</text>
+<rect class="box " x="305" y="316" width="150" height="56" rx="6"/><text class="t" x="380.0" y="340" text-anchor="middle">Answer query</text><text class="s f" x="380.0" y="358" text-anchor="middle">store.ts, top.ts</text>
+<rect class="box new" x="665" y="316" width="125" height="56" rx="6"/><text class="t" x="727.5" y="340" text-anchor="middle">File catalog</text><text class="s f" x="727.5" y="358" text-anchor="middle">catalog.ts</text>
+<rect class="box new" x="305" y="430" width="150" height="56" rx="6"/><text class="t" x="380.0" y="454" text-anchor="middle">Hot windows</text><text class="s f" x="380.0" y="472" text-anchor="middle">hot-windows.ts</text>
+<rect class="box new" x="490" y="430" width="130" height="56" rx="6"/><text class="t" x="555.0" y="454" text-anchor="middle">Plan merges</text><text class="s f" x="555.0" y="472" text-anchor="middle">compaction.ts</text>
+<rect class="box " x="665" y="430" width="125" height="56" rx="6"/><text class="t" x="727.5" y="454" text-anchor="middle">Run jobs</text><text class="s f" x="727.5" y="472" text-anchor="middle">store.ts</text>
+<rect class="box " x="165" y="430" width="115" height="56" rx="6"/><text class="t" x="222.5" y="454" text-anchor="middle">Timers</text><text class="s f" x="222.5" y="472" text-anchor="middle">server.ts</text>
+<rect class="box " x="330" y="604" width="450" height="48" rx="6"/><text class="t" x="555.0" y="624" text-anchor="middle">Merge worker</text><text class="s f" x="555.0" y="642" text-anchor="middle">jobs.ts, segment.ts</text>
+<rect class="box " x="330" y="666" width="450" height="48" rx="6"/><text class="t" x="555.0" y="686" text-anchor="middle">Checkpoint worker</text><text class="s f" x="555.0" y="704" text-anchor="middle">jobs.ts, segment.ts</text>
+<rect class="box " x="882" y="80" width="258" height="56" rx="6"/><text class="t" x="1011.0" y="104" text-anchor="middle">wal-N.log</text><text class="s" x="1011.0" y="122" text-anchor="middle">every accepted batch</text>
+<rect class="box " x="882" y="190" width="122" height="56" rx="6"/><text class="t" x="943.0" y="214" text-anchor="middle">dedupe-N.bin</text><text class="s" x="943.0" y="232" text-anchor="middle">retry hashes</text>
+<rect class="box " x="1018" y="190" width="122" height="56" rx="6"/><text class="t" x="1079.0" y="214" text-anchor="middle">LOCK</text><text class="s f" x="1079.0" y="232" text-anchor="middle">lock.ts</text>
+<rect class="box " x="882" y="316" width="258" height="56" rx="6"/><text class="t" x="1011.0" y="340" text-anchor="middle">manifest.json</text><text class="s" x="1011.0" y="358" text-anchor="middle">the list of live files</text>
+<rect class="box" x="882" y="430" width="258" height="104" rx="6"/><text class="t" x="1011" y="454" text-anchor="middle">Sorted segment files (.seg)</text><rect class="box " x="892" y="470" width="72" height="50" rx="6"/><text class="t" x="928.0" y="500" text-anchor="middle">month</text>
+<rect class="box " x="975" y="470" width="72" height="50" rx="6"/><text class="t" x="1011.0" y="500" text-anchor="middle">day</text>
+<rect class="box " x="1058" y="470" width="72" height="50" rx="6"/><text class="t" x="1094.0" y="500" text-anchor="middle">hour</text>
+<path class="a b" d="M1058,495 H1049" marker-end="url(#A-b)"/>
+<path class="a b" d="M975,495 H966" marker-end="url(#A-b)"/>
+<path class="a w" d="M105,108 H163" marker-end="url(#A-w)"/>
+<path class="a w" d="M280,108 H303" marker-end="url(#A-w)"/>
+<path class="a w" d="M455,108 H488" marker-end="url(#A-w)"/>
+<path class="a w" d="M620,108 H663" marker-end="url(#A-w)"/>
+<path class="a w" d="M790,108 H880" marker-end="url(#A-w)"/>
+<path class="a w" d="M727,136 V168 H380 V198" marker-end="url(#A-w)"/>
+<text class="l" x="554" y="162" text-anchor="middle">only then apply, and reply</text>
+<text class="l" x="125" y="100" text-anchor="middle">write</text>
+<text class="l" x="125" y="336" text-anchor="middle">query</text>
+<path class="a r" d="M105,344 H163" marker-end="url(#A-r)"/>
+<path class="a r" d="M280,344 H303" marker-end="url(#A-r)"/>
+<path class="a r" d="M365,316 V258" marker-end="url(#A-r)"/>
+<path class="a r" d="M420,316 L520,258" marker-end="url(#A-r)"/>
+<path class="a r" d="M455,344 H663" marker-end="url(#A-r)"/>
+<text class="l" x="554" y="336" text-anchor="middle">which files?</text>
+<path class="a r" d="M790,358 H836 V482 H880" marker-end="url(#A-r)"/>
+<text class="l halo" x="842" y="418" text-anchor="start">read blocks</text>
+<path class="a b" d="M380,372 V428" marker-end="url(#A-b)"/>
+<text class="l" x="388" y="405" text-anchor="start">counts slow queries</text>
+<path class="a b" d="M455,458 H488" marker-end="url(#A-b)"/>
+<path class="a b" d="M620,458 H663" marker-end="url(#A-b)"/>
+<path class="a b" d="M222,486 V514 H700 V488" marker-end="url(#A-b)"/>
+<text class="l" x="460" y="508" text-anchor="middle">every second: checkpoint due? merge needed?</text>
+<path class="a b" d="M727,430 V374" marker-end="url(#A-b)"/>
+<text class="l" x="719" y="405" text-anchor="end">commit</text>
+<path class="a b" d="M790,330 H880" marker-end="url(#A-b)"/>
+<text class="l halo" x="836" y="322" text-anchor="middle">replace</text>
+<path class="a b" d="M755,486 V568" marker-end="url(#A-b)" marker-start="url(#A-b)"/>
+<text class="l" x="747" y="560" text-anchor="end">job, new files</text>
+<path class="a b" d="M780,628 H928 V536" marker-end="url(#A-b)" marker-start="url(#A-b)"/>
+<text class="l" x="936" y="622" text-anchor="start">merge</text>
+<path class="a b" d="M780,680 H1094 V522" marker-end="url(#A-b)"/>
+<text class="l" x="936" y="674" text-anchor="start">write hour files</text>
+<path class="a b" d="M1140,108 H1156 V700 H782" marker-end="url(#A-b)"/>
+<text class="l" x="936" y="716" text-anchor="start">replay the log</text>
+</svg>

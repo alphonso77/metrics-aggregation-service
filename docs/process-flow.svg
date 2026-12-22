@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 -16 1136 894" width="1136" height="894" role="img" aria-label="A write is hashed, decoded, checked for overload, logged and then added to memory, with a reply at each exit. Checkpoints freeze memory and turn the log into hour files. Merges combine files. Queries read memory and disk, add up, and rank."><style>
+.zone{stroke-dasharray:4 4}.box{stroke-width:1.2}.box.b{stroke-dasharray:5 4}.store{stroke-width:1.6}
+.z,.t{font:600 14px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif}.s,.l{font:400 13px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif}.s.f{font:400 12.5px ui-monospace,Menlo,Consolas,monospace}.c{font:700 16px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
+.halo{paint-order:stroke;stroke-width:5px}.a{fill:none;stroke-width:1.8}.a.b{stroke-width:1.5;stroke-dasharray:5 4}
+.bg{fill:#ffffff}
+.zone{fill:#f1f3f7;stroke:#bcc4d1}
+.box{fill:#ffffff;stroke:#bcc4d1}
+.box.new{fill:#fff3b8}
+.box.w{fill:#fcece5;stroke:#b4471f}
+.box.r{fill:#e6f1fa;stroke:#1f6aa5}
+.box.b{fill:#f1f3f7;stroke:#5a6475}
+.store{fill:#ffffff;stroke:#1b2230}
+.pill{fill:#ffffff;stroke:#5a6475}
+.z,.s{fill:#535d6e}
+.t,.l,.c.b{fill:#1b2230}
+.halo{stroke:#ffffff}
+.c.w,.h.w{fill:#b4471f}.a.w{stroke:#b4471f}
+.c.r,.h.r{fill:#1f6aa5}.a.r{stroke:#1f6aa5}
+.h.b{fill:#5a6475}.a.b{stroke:#5a6475}
+@media (prefers-color-scheme:dark){
+.bg{fill:#12161d}
+.zone{fill:#191f29;stroke:#465062}
+.box{fill:#212936;stroke:#465062}
+.box.new{fill:#4a4218}
+.box.w{fill:#3a251d;stroke:#f0875c}
+.box.r{fill:#1a2f42;stroke:#6cb2ea}
+.box.b{fill:#191f29;stroke:#a3adbd}
+.store{fill:#212936;stroke:#e3e7ee}
+.pill{fill:#12161d;stroke:#a3adbd}
+.z,.s{fill:#a3adbd}
+.t,.l,.c.b{fill:#e3e7ee}
+.halo{stroke:#12161d}
+.c.w,.h.w{fill:#f0875c}.a.w{stroke:#f0875c}
+.c.r,.h.r{fill:#6cb2ea}.a.r{stroke:#6cb2ea}
+.h.b{fill:#a3adbd}.a.b{stroke:#a3adbd}
+}
+</style>
+<rect class="bg" x="-16" y="-16" width="1136" height="894" rx="8"/>
+<defs><marker id="F-w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="h w" d="M0,0 L10,5 L0,10 z"/></marker><marker id="F-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="h r" d="M0,0 L10,5 L0,10 z"/></marker><marker id="F-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="h b" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+<text class="c w" x="20" y="32">Write a batch</text>
+<text class="c b" x="540" y="32">Checkpoint: memory to disk</text>
+<text class="c b" x="820" y="32">Merge: fewer, bigger files</text>
+<rect class="box w" x="20" y="50" width="310" height="58" rx="6"/><text class="t" x="175.0" y="76" text-anchor="middle">POST /samples</text><text class="s f" x="175.0" y="92" text-anchor="middle">http.ts</text>
+<rect class="box w" x="20" y="134" width="310" height="58" rx="6"/><text class="t" x="175.0" y="160" text-anchor="middle">Hash the body: seen before?</text><text class="s f" x="175.0" y="176" text-anchor="middle">dedupe.ts</text>
+<rect class="box w" x="20" y="218" width="310" height="58" rx="6"/><text class="t" x="175.0" y="244" text-anchor="middle">Decode, then validate every sample</text><text class="s f" x="175.0" y="260" text-anchor="middle">batch.ts, names.ts</text>
+<rect class="box w" x="20" y="302" width="310" height="58" rx="6"/><text class="t" x="175.0" y="328" text-anchor="middle">Is a checkpoint too far behind?</text><text class="s f" x="175.0" y="344" text-anchor="middle">store.ts</text>
+<rect class="box w" x="20" y="386" width="310" height="58" rx="6"/><text class="t" x="175.0" y="412" text-anchor="middle">Append to the log, remember the hash</text><text class="s f" x="175.0" y="428" text-anchor="middle">wal.ts, dedupe.ts</text>
+<rect class="box w" x="20" y="470" width="310" height="58" rx="6"/><text class="t" x="175.0" y="496" text-anchor="middle">Add to each metric and its folders</text><text class="s f" x="175.0" y="512" text-anchor="middle">memtable.ts</text>
+<path class="a w" d="M175,108 V132" marker-end="url(#F-w)"/>
+<path class="a w" d="M175,192 V216" marker-end="url(#F-w)"/>
+<path class="a w" d="M175,276 V300" marker-end="url(#F-w)"/>
+<path class="a w" d="M175,360 V384" marker-end="url(#F-w)"/>
+<path class="a w" d="M175,444 V468" marker-end="url(#F-w)"/>
+<path class="a w" d="M330,163 H350" marker-end="url(#F-w)"/>
+<rect class="pill" x="352" y="148" width="136" height="30" rx="15"/><text class="l" x="420.0" y="168" text-anchor="middle">200 duplicate</text>
+<path class="a w" d="M330,247 H350" marker-end="url(#F-w)"/>
+<rect class="pill" x="352" y="232" width="136" height="30" rx="15"/><text class="l" x="420.0" y="252" text-anchor="middle">400, all rejected</text>
+<path class="a w" d="M330,331 H350" marker-end="url(#F-w)"/>
+<rect class="pill" x="352" y="316" width="136" height="30" rx="15"/><text class="l" x="420.0" y="336" text-anchor="middle">503, retry in 1 s</text>
+<path class="a w" d="M330,499 H350" marker-end="url(#F-w)"/>
+<rect class="pill" x="352" y="484" width="136" height="30" rx="15"/><text class="l" x="420.0" y="504" text-anchor="middle">200 accepted</text>
+<rect class="box b" x="540" y="50" width="256" height="58" rx="6"/><text class="t" x="668.0" y="76" text-anchor="middle">Every second: is one due?</text><text class="s" x="668.0" y="92" text-anchor="middle">new hour, 512 MB, or 2M nodes</text>
+<rect class="box b" x="820" y="50" width="232" height="58" rx="6"/><text class="t" x="936.0" y="76" text-anchor="middle">Every second</text><text class="s" x="936.0" y="92" text-anchor="middle">unless a merge is running</text>
+<rect class="box b" x="540" y="134" width="256" height="58" rx="6"/><text class="t" x="668.0" y="160" text-anchor="middle">Freeze</text><text class="s" x="668.0" y="176" text-anchor="middle">new log, empty tables, hash snapshot</text>
+<rect class="box b" x="820" y="134" width="232" height="58" rx="6"/><text class="t" x="936.0" y="160" text-anchor="middle">Pick files worth merging</text><text class="s f" x="936.0" y="176" text-anchor="middle">compaction.ts</text>
+<rect class="box b" x="540" y="218" width="256" height="58" rx="6"/><text class="t" x="668.0" y="244" text-anchor="middle">Worker replays the old log</text><text class="s" x="668.0" y="260" text-anchor="middle">writes one sorted file per hour</text>
+<rect class="box b" x="820" y="218" width="232" height="58" rx="6"/><text class="t" x="936.0" y="244" text-anchor="middle">Worker merges them</text><text class="s" x="936.0" y="260" text-anchor="middle">compact, or roll up a level</text>
+<rect class="box b" x="540" y="302" width="256" height="58" rx="6"/><text class="t" x="668.0" y="328" text-anchor="middle">Commit: replace the manifest</text><text class="s f" x="668.0" y="344" text-anchor="middle">catalog.ts</text>
+<rect class="box b" x="820" y="302" width="232" height="58" rx="6"/><text class="t" x="936.0" y="328" text-anchor="middle">Commit: replace the manifest</text><text class="s f" x="936.0" y="344" text-anchor="middle">catalog.ts</text>
+<rect class="box b" x="540" y="386" width="256" height="58" rx="6"/><text class="t" x="668.0" y="412" text-anchor="middle">Clean up</text><text class="s" x="668.0" y="428" text-anchor="middle">drop frozen tables, delete old log</text>
+<rect class="box b" x="820" y="386" width="232" height="58" rx="6"/><text class="t" x="936.0" y="412" text-anchor="middle">Clean up</text><text class="s" x="936.0" y="428" text-anchor="middle">delete inputs, unless rolled up</text>
+<path class="a b" d="M668,108 V132" marker-end="url(#F-b)"/>
+<path class="a b" d="M936,108 V132" marker-end="url(#F-b)"/>
+<path class="a b" d="M668,192 V216" marker-end="url(#F-b)"/>
+<path class="a b" d="M936,192 V216" marker-end="url(#F-b)"/>
+<path class="a b" d="M668,276 V300" marker-end="url(#F-b)"/>
+<path class="a b" d="M936,276 V300" marker-end="url(#F-b)"/>
+<path class="a b" d="M668,360 V384" marker-end="url(#F-b)"/>
+<path class="a b" d="M936,360 V384" marker-end="url(#F-b)"/>
+<path class="a b" d="M1052,415 H1068 V163 H1054" marker-end="url(#F-b)"/>
+<text class="l" text-anchor="middle" transform="translate(1084 290) rotate(90)">repeat until none</text>
+<text class="l" x="556" y="578" text-anchor="start">new hour files, manifest</text>
+<text class="l" x="1036" y="578" text-anchor="end">merged file, manifest</text>
+<rect class="pill" x="560" y="476" width="472" height="30" rx="15"/><text class="l" x="796.0" y="496" text-anchor="middle">A job fails: nothing is lost or half-visible; try again in 30 s</text>
+<rect class="store" x="20" y="590" width="468" height="82" rx="6"/><text class="t" x="36" y="616">Memory</text><text class="s" x="36" y="637">Active tables take new writes.</text><text class="s" x="36" y="656">Frozen tables stay readable until the checkpoint commits.</text><rect class="store" x="540" y="590" width="512" height="82" rx="6"/><text class="t" x="556" y="616">Disk</text><text class="s" x="556" y="637">Log (fsynced every second), hash snapshot, manifest,</text><text class="s" x="556" y="656">and hour, day and month files.</text><path class="a w" d="M175,528 V588" marker-end="url(#F-w)"/>
+<path class="a w" d="M330,415 H514 V631 H538" marker-end="url(#F-w)"/>
+<text class="l" x="420" y="407" text-anchor="middle">log record</text>
+<path class="a b" d="M548,444 V588" marker-end="url(#F-b)"/>
+<path class="a b" d="M1044,444 V588" marker-end="url(#F-b)"/>
+<text class="c r" x="20" y="730">Answer a query</text>
+<rect class="box r" x="20" y="744" width="200" height="58" rx="6"/><text class="t" x="120.0" y="770" text-anchor="middle">GET /stats or /top</text><text class="s f" x="120.0" y="786" text-anchor="middle">http.ts</text>
+<rect class="box r" x="252" y="744" width="200" height="58" rx="6"/><text class="t" x="352.0" y="770" text-anchor="middle">Pick tables and files</text><text class="s f" x="352.0" y="786" text-anchor="middle">catalog.ts</text>
+<rect class="box r" x="484" y="744" width="200" height="58" rx="6"/><text class="t" x="584.0" y="770" text-anchor="middle">Read and add up</text><text class="s f" x="584.0" y="786" text-anchor="middle">memtable.ts, segment.ts</text>
+<rect class="box r" x="716" y="744" width="200" height="58" rx="6"/><text class="t" x="816.0" y="770" text-anchor="middle">/top: rank the sums</text><text class="s f" x="816.0" y="786" text-anchor="middle">top.ts</text>
+<path class="a r" d="M220,773 H250" marker-end="url(#F-r)"/>
+<path class="a r" d="M452,773 H482" marker-end="url(#F-r)"/>
+<path class="a r" d="M684,773 H714" marker-end="url(#F-r)"/>
+<path class="a r" d="M916,773 H946" marker-end="url(#F-r)"/>
+<rect class="pill" x="948" y="758" width="104" height="30" rx="15"/><text class="l" x="1000.0" y="778" text-anchor="middle">200 result</text>
+<path class="a r" d="M470,672 L520,742" marker-end="url(#F-r)"/>
+<path class="a r" d="M620,672 V742" marker-end="url(#F-r)"/>
+<text class="l" x="628" y="710" text-anchor="start">rows for this window, plus lower-level files not yet rolled up</text>
+<path class="a r" d="M120,802 V824" marker-end="url(#F-r)"/>
+<rect class="pill" x="40" y="826" width="160" height="30" rx="15"/><text class="l" x="120.0" y="846" text-anchor="middle">400 bad parameter</text>
+<path class="a b" d="M352,802 V824" marker-end="url(#F-b)"/>
+<rect class="pill" x="212" y="826" width="400" height="30" rx="15"/><text class="l" x="412.0" y="846" text-anchor="middle">over 16 files, 20 times a minute: marks the window hot</text>
+</svg>
