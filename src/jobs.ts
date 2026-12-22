@@ -1,20 +1,12 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Row } from "./aggregate.ts";
+import { segmentName } from "./layout.ts";
+import type { Segment } from "./manifest.ts";
 import { HourTables } from "./memtable.ts";
 import { mergeSorted, SegmentReader, SegmentWriter } from "./segment.ts";
 import { replayWal } from "./wal.ts";
 import type { Level } from "./window.ts";
-
-export interface Segment {
-  file: string;
-  level: Level;
-  start: number;
-  rows: number;
-  bytes: number;
-  /** True once this data is also in a file of the next level up. */
-  rolledUp: boolean;
-}
 
 /** Turns WAL files into one sorted segment per hour. */
 export interface CheckpointJob {
@@ -38,7 +30,7 @@ export type Job = CheckpointJob | MergeJob;
 export type JobRunner = (job: Job) => Promise<Segment[]>;
 
 function writeSegment(dir: string, level: Level, start: number, seq: number, rows: Iterable<Row>): Segment {
-  const file = `${level}-${start}-${seq}.seg`;
+  const file = segmentName(level, start, seq);
   const path = join(dir, file);
   const writer = new SegmentWriter(path);
   let finished = false;

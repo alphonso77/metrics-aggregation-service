@@ -1,5 +1,5 @@
 import { InputError, validateMetricName } from "./names.ts";
-import { HOUR_MS, MAX_TIMESTAMP, parseIsoTime, windowStart } from "./window.ts";
+import { HOUR_MS, MAX_TIMESTAMP, MIN_TIMESTAMP, parseIsoTime, windowStart } from "./window.ts";
 
 /** A decoded request. Each distinct name appears once; samples refer to it by index. */
 export interface Batch {
@@ -16,7 +16,6 @@ export const BINARY_CONTENT_TYPE = "application/x-metrics-batch";
 
 const MAGIC = 0x3147414d; // "MAG1", little-endian
 const HEADER_BYTES = 16;
-const MIN_TIMESTAMP = 1e11; // 1973 in ms. Anything lower is almost certainly epoch seconds.
 const MAX_VALUE = 1e280; // Leaves room to sum any realistic number of samples without overflow.
 const MAX_HOURS = 10_000; // Each hour costs a table and a file. This still fits a year per batch.
 
@@ -30,9 +29,16 @@ function decodeText(bytes: Uint8Array): string {
   }
 }
 
-/** Decodes and validates a whole batch. Throws InputError if any sample is bad. */
+/** Only checks the layout. Batches from callers must also pass validateBatch. */
 export function decodeBatch(body: Uint8Array, format: Format): Batch {
-  const batch = format === BINARY_FORMAT ? decodeBinary(body) : decodeJson(body);
+  return format === BINARY_FORMAT ? decodeBinary(body) : decodeJson(body);
+}
+
+/**
+ * Throws InputError if any sample is bad. Separate from decoding because WAL replay must skip it:
+ * those batches were already accepted, and a rule added since then must not block a restart.
+ */
+export function validateBatch(batch: Batch): void {
   for (const name of batch.names) validateMetricName(name);
   const { nameIndex, timestamps, values } = batch;
   const hours = new Set<number>();
@@ -51,7 +57,6 @@ export function decodeBatch(body: Uint8Array, format: Format): Batch {
     }
     if (nameIndex[i] >= batch.names.length) throw new InputError(`sample ${i}: name index out of range`);
   }
-  return batch;
 }
 
 /** Accepts one sample object or an array: {"name", "value", "timestamp"}. */

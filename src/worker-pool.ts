@@ -1,4 +1,5 @@
-import type { Job, JobRunner, Segment } from "./jobs.ts";
+import type { Job, JobRunner } from "./jobs.ts";
+import type { Segment } from "./manifest.ts";
 
 /** One thread per job type, so a long merge can't delay checkpoints. Each runs one job at a time. */
 export function createWorkerRunner(): JobRunner {

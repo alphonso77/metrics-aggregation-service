@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createHandler } from "../src/server.ts";
+import { createHandler } from "../src/http.ts";
 import { BINARY_CONTENT_TYPE } from "../src/batch.ts";
 import { openStore, tempDir, toBinary } from "./helpers.ts";
 
@@ -83,7 +83,7 @@ describe("query endpoints", () => {
   test("rejects bad parameters", async () => {
     for (const path of [
       "/stats?window=day", "/stats?metric=a/b&folder=a&window=day", "/stats?metric=ab&window=day",
-      "/stats?metric=a/b&window=week", "/stats?metric=a/b&window=day&at=nope", "/stats?metric=a/b&window=day&at=8640000000000000", "/top?window=day&n=0", "/top?window=day&n=x",
+      "/stats?metric=a/b&window=week", "/stats?metric=a/b&window=day&at=nope", "/stats?metric=a/b&window=day&at=1773152400", "/stats?metric=a/b&window=day&at=8640000000000000", "/top?window=day&n=0", "/top?window=day&n=x",
     ]) expect((await client().get(path)).status).toBe(400);
     expect((await client().get("/nope")).status).toBe(404);
   });

@@ -26,7 +26,7 @@ Each is a choice the build had to make. The retry-window and batching points wer
 - **A retry that regroups samples is not recognized,** because the check compares a 64-bit hash of the whole payload. Two different batches can share a hash, and the second is then dropped: about a 1 in 10,000 chance per year at 100 batches/s.
 - **The retry window is timed by the server's clock** from when the batch arrived, not by the samples' timestamps. It lasts at least 1 hour and less than 3.
 - **Clients batch their samples.** Retry-check memory grows with batches per second, not samples: about 720k hashes and 11-23 MB at 100 batches/s.
-- **Timestamps** are epoch milliseconds, or ISO 8601: a date, or a time with `Z` or an offset. Anything before 3 March 1973 is rejected as probable epoch seconds. Future timestamps are accepted, up to the year 9999.
+- **Timestamps** are epoch milliseconds, or ISO 8601: a date, or a time with `Z` or an offset. Anything before 3 March 1973 is rejected as probable epoch seconds; in a query, this applies only to a numeric `at`. Future timestamps are accepted, up to the year 9999.
 - **Names.** Beyond the brief's one-slash rule, empty path segments are rejected, so a name cannot start or end with a slash or contain two in a row.
 - **A path that is both a metric and a folder** is kept as two entries. The folder's statistics exclude the same-named metric's samples, and top-N lists the path twice.
 - **Top-N** breaks ties by name. N defaults to 10, and the window defaults to the current one.

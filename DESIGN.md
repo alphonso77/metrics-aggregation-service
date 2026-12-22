@@ -18,6 +18,8 @@ GET /stats, /top <- memory + files       hour files -> day files -> month files
 
 **Durability and retries.** Each batch reaches the OS via the WAL before it is acknowledged, so a process crash loses nothing. Fsync runs every second, so power loss costs about a second. A 64-bit hash of the raw payload is remembered across restarts for at least an hour, and a repeat in that time is not counted. If checkpoints fall behind, ingest returns 503.
 
+**Data directory.** `manifest.json` lists the live files, and replacing it atomically commits a checkpoint or merge. At startup, files with the service's own names that it doesn't list are crash leftovers and are deleted; other files are left alone. If the manifest is missing but segments exist, the server refuses to start.
+
 | Complexity | Time | Memory |
 |---|---|---|
 | Ingest, S samples with M distinct names, depth D | O(S + M x D) | O(active nodes since last checkpoint) |
@@ -27,3 +29,5 @@ GET /stats, /top <- memory + files       hour files -> day files -> month files
 **At 100x.** The single ingest thread is the limit (about 1M samples/s at 1M names). Partition by hash of the full metric name, with this design inside each partition; queries merge the partitions' rows, and top-N sums each child across them before ranking. On one large server (untested), partitions are threads fed from a shared WAL. The tradeoff: in bursts, trees fill seconds behind the log, so queries lag.
 
 Assumptions and departures from the brief: [docs/clarifications.md](docs/clarifications.md).
+
+Diagrams, what each file does and how to extend it: [docs/code-map.md](docs/code-map.md).
