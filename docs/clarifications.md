@@ -45,6 +45,12 @@ Where the brief and the design session disagree, the session's decision was buil
 
 One decision reversed during the session: retries were first to be accepted and counted, then detected and not counted. The later decision was built.
 
+## Known limit: retry-check memory has no cap
+
+- **The limit.** No setting caps the memory the retry check uses. It grows with batches per second: about 8 GB at 55k one-sample requests/s, the most one server accepted in testing. The only ceiling is the runtime's, 2^28 (268M) hashes per set, and a set that reaches it fails new batches and miscounts them. That takes about 74,500 batches/s sustained for an hour.
+- **The proposal, not built.** Add a `MAX_DEDUPE_HASHES` setting, like `MAX_NODES` (default 2^22 per set, about 128 MB for both sets). Reaching it rotates the sets early, so under load the retry window shrinks instead of memory running out; each early rotation is counted and logged.
+- **Rejected:** a minimum batch size (refuses small clients and doesn't bound memory), not deduplicating when full (silent double counts), and a Bloom filter (a false positive drops a new batch).
+
 ## Open question
 
 **Must retries older than the retry window be recognized?** Without changing the request contract, the only lever is keeping hashes longer. Each extra hour costs about 6-12 MB at 100 batches/s. Keeping them forever means about 3 billion hashes a year at 100 batches/s, on disk, and 128-bit hashes, since 64-bit ones would have about a 1 in 4 chance of a collision in the first year. Any answer has to keep time and space close to today's.
