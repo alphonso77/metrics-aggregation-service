@@ -26,6 +26,6 @@ GET /stats, /top <- memory + files       hour files -> day files -> month files
 
 **At 100x.** One server is not enough: partition by full metric name, which spreads load evenly, and have queries merge folder partials from all partitions before ranking.
 
-**Assumptions.** Batches are all-or-nothing. Byte-identical batches within the retry window are the same batch; a retry that regroups samples is not recognized. Late data is accepted at any age. Unknown names and empty windows both return `count: 0`. Timestamps are epoch milliseconds, or ISO 8601 with `Z` or an offset. A batch may span at most 10,000 distinct hours, and values are limited to ±1e280 so sums can't overflow.
+**Assumptions.** Batches are all-or-nothing. Byte-identical batches within the retry window are the same batch; a retry that regroups samples is not recognized. Late data is accepted at any age. Unknown names and empty windows both return `count: 0`. Timestamps are epoch milliseconds, or ISO 8601 with `Z` or an offset. A batch may span at most 10,000 distinct hours, and values are limited to ±1e280 so sums can't overflow. Clients batch their samples: retry-check memory scales with batches/s, not samples (about 23 MB at 100 batches/s; tens of GB with one-sample requests at 500k/s), and nothing caps it.
 
 **Known limits.** Top-N on a folder with 1M direct children takes about 0.3 s, and pauses ingest that long if they are in memory. If checkpoints fall behind, ingest returns 503 instead of exhausting memory.
