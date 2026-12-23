@@ -2,7 +2,7 @@ import { mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { fsyncDirectory } from "./files.ts";
 import { isManagedName, walSeq } from "./layout.ts";
-import { loadManifest, saveManifest, type Manifest, type Segment } from "./manifest.ts";
+import { loadManifest, saveManifest, VERSION, type Manifest, type Segment } from "./manifest.ts";
 import { SegmentReader } from "./segment.ts";
 import { LEVELS, levelsBelow, windowEnd, windowKey, type Level } from "./window.ts";
 
@@ -55,7 +55,8 @@ export class SegmentCatalog {
 
   /** Atomic: after a crash, either all of the change is visible or none of it. */
   commit(change: Partial<Pick<Manifest, "walFloor" | "dedupeFile" | "segments">>): void {
-    const next = { ...this.manifest, ...change, nextSeq: this.nextSeq };
+    // This server's version, not the loaded one: an older server must refuse what is written from here on.
+    const next = { ...this.manifest, ...change, version: VERSION, nextSeq: this.nextSeq };
     fsyncDirectory(this.dir); // New segment files must be durable before anything refers to them.
     saveManifest(this.dir, next);
     this.manifest = next;
