@@ -34,16 +34,15 @@ const RIVAL = `
  * so the attempt has to come from another process. It takes about as long as starting Bun does.
  *
  * It must not run what the server was started with a second time: a preload could print, fail
- * or stay alive there, and the answer would be lost. So it gets an empty config in place of any
- * bunfig.toml, starts in the root directory, and is not given the variables that name a preload.
- * Only its last line counts, whatever else prints. An answer that is lost anyway is "unknown",
- * which lockDirectory reports.
+ * or stay alive there, a debugger setting could make it wait to be attached to, and the answer
+ * would be lost. So it gets an empty config in place of any bunfig.toml, starts in the root
+ * directory, and is given none of the server's environment. Only its last line counts, whatever
+ * else prints. An answer that is lost anyway is "unknown", which lockDirectory reports.
  */
 export function tryFromAnotherProcess(path: string): Rival {
   try {
-    const { BUN_OPTIONS: _, BUN_INSPECT_PRELOAD: __, ...env } = process.env;
     const { stdout } = Bun.spawnSync([process.execPath, `--config=${devNull}`, "-e", RIVAL], {
-      env: { ...env, BUN_BE_BUN: "1", LOCK_PATH: resolve(path) }, // BUN_BE_BUN: for a compiled server.
+      env: { BUN_BE_BUN: "1", LOCK_PATH: resolve(path) }, // BUN_BE_BUN: for a compiled server.
       cwd: "/", stdout: "pipe", stderr: "ignore", timeout: 10_000,
     });
     const said = stdout.toString().trim().split("\n").at(-1);
@@ -133,6 +132,9 @@ function createLockFile(path: string): void {
  * SQLite follows symbolic links itself, one name at a time: the path resolved so far plus the next
  * name must fit its buffer, and so must the result. The path as written is never measured, so one
  * that is longer can work, and a short one can fail on the way through a long directory.
+ *
+ * Not explained: a link whose own target passes through such a long directory to another link.
+ * SQLite walks the target's names too; this walks only the names of the path as written.
  */
 function pathTooLong(path: string, err: unknown): string {
   if (process.platform !== "linux" || (err as { code?: string }).code !== "SQLITE_CANTOPEN") return "";

@@ -185,19 +185,23 @@ test("the try from another process ignores a bunfig.toml and its preload beside 
   }
 });
 
-test("the try from another process leaves out a preload named in the environment", () => {
+test("the try from another process is given none of the server's environment: no preload, no debugger", () => {
   const home = tempDir();
   // Keeps printing, would keep the process alive, and prints once more as it ends.
   writeFileSync(join(home, "pre.ts"),
     'setInterval(() => console.log("tick"), 50);\nprocess.on("exit", () => console.log("flushed"));\n');
   const dir = tempDir();
   const unlock = lockDirectory(dir);
-  const before = { BUN_OPTIONS: process.env.BUN_OPTIONS, BUN_INSPECT_PRELOAD: process.env.BUN_INSPECT_PRELOAD };
+  const before = {
+    BUN_OPTIONS: process.env.BUN_OPTIONS, BUN_INSPECT_PRELOAD: process.env.BUN_INSPECT_PRELOAD,
+    BUN_INSPECT: process.env.BUN_INSPECT,
+  };
   try {
     const cases: [keyof typeof before, string][] = [
       ["BUN_OPTIONS", `--preload ${join(home, "pre.ts")}`],
       ["BUN_OPTIONS", "--preload ./no-such-preload.ts"], // Can't even be found from where the other process starts.
       ["BUN_INSPECT_PRELOAD", join(home, "pre.ts")],
+      ["BUN_INSPECT", "ws://127.0.0.1:6499/abc?wait=1"], // Would wait for a debugger to attach.
     ];
     for (const [name, value] of cases) {
       process.env[name] = value;
