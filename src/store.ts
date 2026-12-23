@@ -259,7 +259,7 @@ export class Store {
         this.catalog.deleteFiles(obsolete);
         this.stats.merges++;
       }
-      this.hotWindows.clearHot();
+      this.hotWindows.clearHot((level, start) => this.catalog.segmentsFor(level, start).length);
     } finally {
       this.maintaining = false;
     }
