@@ -23,6 +23,8 @@ export interface StoreOptions {
   /** Checkpoint when the WAL or the in-memory tables reach these sizes. */
   maxWalBytes?: number;
   maxNodes?: number;
+  /** Each of the two retry-check hash sets rotates early once it holds this many hashes. */
+  maxDedupeHashes?: number;
   /** A query reading more files than this counts as slow for its window... */
   hotFiles?: number;
   /** ...and this many slow queries within a minute trigger compaction of that window. */
@@ -73,7 +75,9 @@ export class Store {
   private maintaining = false;
   private lastCheckpointHour: number;
 
-  readonly stats = { samples: 0, batches: 0, duplicates: 0, checkpoints: 0, merges: 0, hotCompactions: 0 };
+  readonly stats = {
+    samples: 0, batches: 0, duplicates: 0, checkpoints: 0, merges: 0, hotCompactions: 0, earlyRotations: 0,
+  };
 
   constructor(options: StoreOptions) {
     this.dir = options.dir;
@@ -87,7 +91,9 @@ export class Store {
 
     this.catalog = new SegmentCatalog(this.dir);
     const { dedupeFile } = this.catalog;
-    this.deduper = dedupeFile ? Deduper.deserialize(readFileSync(join(this.dir, dedupeFile))) : new Deduper();
+    this.deduper = dedupeFile
+      ? Deduper.deserialize(readFileSync(join(this.dir, dedupeFile)), options.maxDedupeHashes)
+      : new Deduper(options.maxDedupeHashes);
     this.activeWals = this.catalog.recover();
     for (const seq of this.activeWals) this.replay(seq);
     if (this.walEnabled) this.openWal();
@@ -106,8 +112,10 @@ export class Store {
     const batch = decodeBatch(body, format);
     validateBatch(batch);
     if (this.isOverloaded()) throw new OverloadedError("checkpointing can't keep up; retry shortly");
+    // Before the batch is logged: an error after that would leave it counted but answered as failed.
+    if (this.deduper.makeRoom(now)) this.stats.earlyRotations++;
     this.wal?.append(body, format, hash, now);
-    this.deduper.add(hash, now); // It's in the WAL now, so a retry must not add it again.
+    this.deduper.add(hash); // It's in the WAL now, so a retry must not add it again. This can't fail.
     try {
       this.active.apply(batch);
     } catch (err) {
@@ -289,7 +297,8 @@ export class Store {
     const file = walName(seq);
     const ignored = replayWal(join(this.dir, file), (batch, hash, receivedAt) => {
       this.active.apply(batch);
-      this.deduper.add(hash, receivedAt);
+      if (this.deduper.makeRoom(receivedAt)) this.stats.earlyRotations++;
+      this.deduper.add(hash);
     });
     if (ignored > 0) console.warn(`${file}: ignored ${ignored} bytes after the last intact record`);
   }
