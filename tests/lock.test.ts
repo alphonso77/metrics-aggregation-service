@@ -182,6 +182,28 @@ test("the try from another process ignores a bunfig.toml and its preload beside 
   }
 });
 
+test("the try from another process leaves out a preload named in BUN_OPTIONS", () => {
+  const home = tempDir();
+  // Keeps printing, and would keep the process alive.
+  writeFileSync(join(home, "pre.ts"), 'setInterval(() => console.log("tick"), 50);\n');
+  const dir = tempDir();
+  const unlock = lockDirectory(dir);
+  const before = process.env.BUN_OPTIONS;
+  try {
+    // A relative one can't even be found from where the other process starts.
+    for (const preload of [join(home, "pre.ts"), "./no-such-preload.ts"]) {
+      process.env.BUN_OPTIONS = `--preload ${preload}`;
+      const started = performance.now();
+      expect([preload, tryFromAnotherProcess(join(dir, "directory.lock"))]).toEqual([preload, "refused"]);
+      expect(performance.now() - started).toBeLessThan(5000); // Not the 10 s timeout.
+    }
+  } finally {
+    if (before === undefined) delete process.env.BUN_OPTIONS;
+    else process.env.BUN_OPTIONS = before;
+    unlock();
+  }
+});
+
 /** A directory whose path is exactly `bytes` long, with no symbolic link in it. */
 function dirWithPathOf(bytes: number): string {
   let dir = realpathSync(tempDir());
@@ -209,4 +231,12 @@ test.skipIf(process.platform !== "linux")("on Linux, a data directory path too l
   const long = dirWithPathOf(480);
   symlinkSync(tempDir(), join(long, "to-short"));
   lockDirectory(join(long, "to-short", "x".repeat(40)))(); // 529 bytes as written.
+
+  // But a link that itself lies past the limit can't be followed, however short the path it leads to.
+  const deep = dirWithPathOf(510);
+  symlinkSync(tempDir(), join(deep, "l"));
+  expect(() => lockDirectory(join(deep, "l", "data"))).toThrow(
+    `The data directory's path as written is 517 bytes long (${join(deep, "l", "data")}), too long for the lock to `
+      + "follow its symbolic links, and the lock on it works up to 489 bytes: use a shorter path",
+  );
 });
