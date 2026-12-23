@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { emptyAggregate, mergeInto, type Aggregate, type Kind } from "./aggregate.ts";
 import { decodeBatch, validateBatch, type Format } from "./batch.ts";
@@ -274,11 +274,17 @@ export class Store {
   private freeze(): Frozen {
     // Snapshot the hashes now: they must cover exactly the WAL files being retired.
     const dedupeFile = dedupeName(this.catalog.allocateSeq());
-    writeFileAtomic(join(this.dir, dedupeFile), this.deduper.serialize());
     const oldWal = this.wal!;
     const walBytes = this.activeWals.map((seq) => this.replayedBytes.get(seq) ?? oldWal.size);
     const frozen = { tables: this.active, wals: this.activeWals, walBytes, dedupeFile };
-    this.openWal(); // Last step that can fail. If it does, the old tables and WAL stay in use.
+    try {
+      writeFileAtomic(join(this.dir, dedupeFile), this.deduper.serialize());
+      this.openWal(); // Last step that can fail. If it does, the old tables and WAL stay in use.
+    } catch (err) {
+      // The retry writes a new snapshot, so this one would be left until the next start.
+      if (existsSync(join(this.dir, dedupeFile))) this.catalog.deleteFiles([dedupeFile]);
+      throw err;
+    }
     oldWal.close().catch((err) => console.error("WAL sync failed:", err));
     this.active = new HourTables();
     this.activeWals = this.activeWals.slice(-1); // Just the one opened above.
@@ -342,6 +348,7 @@ export class Store {
       fsyncDirectory(this.dir);
     } catch (err) {
       wal.close().catch(() => {}); // It's empty.
+      this.catalog.deleteFiles([walName(seq)]);
       throw err;
     }
     this.wal = wal;

@@ -354,6 +354,28 @@ describe("when a checkpoint can't even start", () => {
     expect(openStore({ dir }).aggregate("a", FOLDER, "day", DAY).count).toBe(accepted + 100);
   });
 
+  test("the failed attempts leave no snapshot or WAL files behind", async () => {
+    const dir = tempDir();
+    const store = openStore({ dir });
+    ingest(store, [{ name: "a/b", value: 5, timestamp: T }]);
+    const before = readdirSync(dir);
+    const real = files.fsyncDirectory;
+    let seen = 1;
+    spyOn(files, "fsyncDirectory").mockImplementation((path) => { // Fails only right after a WAL is created.
+      const wals = filesIn(dir, /^wal-/).length;
+      if (wals > seen) throw new Error("EIO");
+      seen = wals;
+      real(path);
+    });
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await expect(store.checkpoint()).rejects.toThrow("EIO");
+      expect(readdirSync(dir)).toEqual(before);
+    }
+    mock.restore();
+    await store.checkpoint();
+    expect(count(openStore({ dir }))).toBe(1);
+  });
+
   test("a burst is still accepted when no checkpoint has failed", () => {
     const store = openStore({ maxNodes: 1000 });
     for (let batch = 0; batch < 50; batch++) ingest(store, metrics(batch));
