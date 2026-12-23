@@ -3,12 +3,13 @@ import { join } from "node:path";
 import { emptyAggregate, mergeInto, type Aggregate, type Kind } from "./aggregate.ts";
 import { decodeBatch, validateBatch, type Format } from "./batch.ts";
 import { SegmentCatalog } from "./catalog.ts";
-import { applyMerge, isClosed, planMerge } from "./compaction.ts";
+import { applyMerge, isClosed, planMerge, type Merge } from "./compaction.ts";
 import { Deduper } from "./dedupe.ts";
 import { fsyncDirectory, writeFileAtomic } from "./files.ts";
 import { HotWindows } from "./hot-windows.ts";
 import type { JobRunner } from "./jobs.ts";
 import { dedupeName, walName } from "./layout.ts";
+import type { Segment } from "./manifest.ts";
 import { HourTables, type Memtable } from "./memtable.ts";
 import { splitPath } from "./names.ts";
 import type { SegmentReader } from "./segment.ts";
@@ -44,6 +45,8 @@ interface Frozen {
   tables: HourTables;
   wals: number[];
   dedupeFile: string;
+  /** Set once they are written. From then on a retry only has the manifest commit left to do. */
+  segments?: Segment[];
 }
 
 const QUERY_SLICE_MS = 5;
@@ -70,6 +73,8 @@ export class Store {
   private readonly deduper: Deduper;
   /** Still queried until its segments are committed. */
   private frozen: Frozen | undefined;
+  /** A merge whose output is written but not committed yet, because the manifest commit failed. */
+  private pendingMerge: { merge: Merge; output: Segment } | undefined;
 
   private checkpointing = false;
   /** The last attempt threw, whether or not it got as far as freezing the tables. */
@@ -208,7 +213,8 @@ export class Store {
 
   /**
    * Swaps in empty tables and a new WAL, then has the worker rebuild the old tables from the old
-   * WAL and write them as segments. Safe to retry: nothing changes until the manifest commit.
+   * WAL and write them as segments. Safe to retry: nothing changes until the manifest commit,
+   * and a retry redoes only the steps that haven't succeeded.
    */
   async checkpoint(): Promise<void> {
     if (this.checkpointing || !this.walEnabled || this.closed) return;
@@ -217,15 +223,20 @@ export class Store {
     try {
       const frozen = (this.frozen ??= this.freeze());
       const walFiles = frozen.wals.map(walName);
-      const segments = await this.runJob({
-        type: "checkpoint", dir: this.dir, seq: this.catalog.allocateSeq(), walFiles,
-      });
-      if (this.closed) return;
+      if (!frozen.segments) {
+        const segments = await this.runJob({
+          type: "checkpoint", dir: this.dir, seq: this.catalog.allocateSeq(), walFiles,
+        });
+        if (this.closed) return;
+        frozen.segments = segments;
+      }
       const oldDedupe = this.catalog.dedupeFile;
+      // If this throws, the segments are kept for the retry and not deleted: the failure may have
+      // come after the new manifest replaced the old one on disk, and then it lists them.
       this.catalog.commit({
         walFloor: this.activeWals[0],
         dedupeFile: frozen.dedupeFile,
-        segments: [...this.catalog.segments, ...segments],
+        segments: [...this.catalog.segments, ...frozen.segments],
       });
       this.frozen = undefined; // Same tick as the commit, so queries never see data twice.
       this.checkpointFailed = false;
@@ -255,7 +266,7 @@ export class Store {
 
   // ---- Compaction and rollups ---------------------------------------------------------------
 
-  /** Runs merges until none are needed. */
+  /** Runs merges until none are needed, starting with one whose commit failed last time. */
   async maintain(): Promise<void> {
     if (this.maintaining || this.closed) return;
     this.maintaining = true;
@@ -263,19 +274,26 @@ export class Store {
       const isSettled = (level: Level, start: number) =>
         isClosed(level, start, this.now()) || this.hotWindows.contains(level, start);
       for (;;) {
-        const merge = planMerge(this.catalog.windows, isSettled);
-        if (!merge) break;
-        const [output] = await this.runJob({
-          type: "merge",
-          dir: this.dir,
-          seq: this.catalog.allocateSeq(),
-          inputs: merge.inputs.map((s) => s.file),
-          level: merge.level,
-          start: merge.start,
-        });
-        if (this.closed) return;
+        if (!this.pendingMerge) {
+          const merge = planMerge(this.catalog.windows, isSettled);
+          if (!merge) break;
+          const [output] = await this.runJob({
+            type: "merge",
+            dir: this.dir,
+            seq: this.catalog.allocateSeq(),
+            inputs: merge.inputs.map((s) => s.file),
+            level: merge.level,
+            start: merge.start,
+          });
+          if (this.closed) return;
+          this.pendingMerge = { merge, output };
+        }
+        // Its inputs are all still live: only merges remove segments, and none runs before this
+        // one is committed. Checkpoints may have added some, which applyMerge keeps.
+        const { merge, output } = this.pendingMerge;
         const { segments, obsolete } = applyMerge(this.catalog.segments, merge, output);
-        this.catalog.commit({ segments });
+        this.catalog.commit({ segments }); // If this throws, the output is kept, as in checkpoint().
+        this.pendingMerge = undefined;
         this.catalog.deleteFiles(obsolete);
         this.stats.merges++;
       }

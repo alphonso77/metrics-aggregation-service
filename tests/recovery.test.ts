@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { readdirSync, readFileSync, renameSync, truncateSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FOLDER, METRIC } from "../src/aggregate.ts";
 import * as files from "../src/files.ts";
 import { runJob, type JobRunner } from "../src/jobs.ts";
 import { VERSION, type Manifest } from "../src/manifest.ts";
 import { OverloadedError } from "../src/store.ts";
-import { DAY_MS, HOUR_MS, windowStart } from "../src/window.ts";
+import { DAY_MS, HOUR_MS, LEVELS, windowStart } from "../src/window.ts";
 import { ingest, openStore, tempDir } from "./helpers.ts";
 
 const T = Date.parse("2026-03-10T14:20:00Z");
@@ -16,6 +16,7 @@ afterEach(() => mock.restore()); // So a failing test's injected faults don't fa
 
 const readManifest = (dir: string): Manifest => JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
 const filesIn = (dir: string, pattern: RegExp) => readdirSync(dir).filter((f) => pattern.test(f)).sort();
+const liveSegments = (dir: string) => readManifest(dir).segments.map((s) => s.file).sort();
 const count = (store: ReturnType<typeof openStore>, name = "a/b") => store.aggregate(name, METRIC, "day", DAY).count;
 
 describe("a file the manifest lists", () => {
@@ -54,6 +55,90 @@ describe("a file the manifest lists", () => {
     renameSync(`${dedupe}.moved`, dedupe);
     expect(count(openStore({ dir }))).toBe(2);
   });
+});
+
+describe("a manifest commit that keeps failing", () => {
+  /** The manifest's temporary file can't be created, as on a full disk. */
+  const blockManifest = (dir: string) => mkdirSync(join(dir, "manifest.json.tmp"));
+  const unblockManifest = (dir: string) => rmdirSync(join(dir, "manifest.json.tmp"));
+  const HOURS = [T, T + HOUR_MS, T + 2 * HOUR_MS];
+
+  /** Counts the jobs run, to tell a retried commit from a repeated job. */
+  function countingJobs() {
+    const ran = { checkpoint: 0, merge: 0 };
+    const run: JobRunner = async (job) => {
+      ran[job.type]++;
+      return runJob(job);
+    };
+    return { run, ran };
+  }
+
+  test("doesn't make a checkpoint write its segments again", async () => {
+    const dir = tempDir();
+    const jobs = countingJobs();
+    const store = openStore({ dir, runJob: jobs.run });
+    ingest(store, HOURS.map((timestamp) => ({ name: "a/b", value: 1, timestamp })));
+    await store.checkpoint();
+    ingest(store, HOURS.map((timestamp) => ({ name: "a/b", value: 2, timestamp })));
+    let expected = 6;
+
+    blockManifest(dir);
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      await expect(store.checkpoint()).rejects.toThrow("manifest.json.tmp");
+      expect(jobs.ran.checkpoint).toBe(2); // The one committed above and this one's first attempt.
+      expect(filesIn(dir, /\.seg$/)).toHaveLength(3 + 3); // The live ones and one attempt's, however many attempts.
+      ingest(store, [{ name: "a/b", value: 10 + attempt, timestamp: T }]);
+      expect(count(store)).toBe(++expected);
+      expect(store.checkpointDue()).toBe(true);
+    }
+    unblockManifest(dir);
+    await store.checkpoint();
+    expect(jobs.ran.checkpoint).toBe(2);
+    expect(count(store)).toBe(expected);
+    expect(filesIn(dir, /\.seg$/)).toEqual(liveSegments(dir));
+    await store.checkpoint(); // The samples that arrived meanwhile.
+    expect(filesIn(dir, /\.seg$/)).toEqual(liveSegments(dir));
+
+    expect(count(openStore({ dir }))).toBe(expected);
+    expect(filesIn(dir, /\.seg$/)).toEqual(liveSegments(dir));
+  });
+
+  for (const [kind, checkpoints] of [["compaction", 2], ["rollup", 1]] as const) {
+    test(`doesn't make a ${kind} run again, and a checkpoint may commit before its retry`, async () => {
+      const dir = tempDir();
+      const jobs = countingJobs();
+      let clock = T;
+      const open = () => openStore({ dir, now: () => clock, runJob: jobs.run });
+      const store = open();
+      let expected = 0;
+      const add = async () => {
+        ingest(store, [{ name: "a/b", value: ++expected, timestamp: T }]);
+        await store.checkpoint();
+      };
+      const counts = (s: typeof store) => LEVELS.map((level) => s.aggregate("a/b", METRIC, level, windowStart(level, T)).count);
+      for (let i = 0; i < checkpoints; i++) await add();
+      clock += 40 * DAY_MS; // The hour, day and month are closed: a compaction if there are two files, then rollups.
+
+      blockManifest(dir);
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        await expect(store.maintain()).rejects.toThrow("manifest.json.tmp");
+        expect(jobs.ran.merge).toBe(1);
+        expect(filesIn(dir, /\.seg$/)).toHaveLength(checkpoints + 1);
+        expect(counts(store)).toEqual([expected, expected, expected]);
+      }
+      unblockManifest(dir);
+      await add(); // A late sample for the same hour: this commit lands before the merge's.
+      expect(counts(store)).toEqual([expected, expected, expected]);
+      expect(jobs.ran.merge).toBe(1);
+
+      await store.maintain();
+      expect(counts(store)).toEqual([expected, expected, expected]);
+      expect(store.status().segments.month.files).toBe(1);
+      expect(filesIn(dir, /\.seg$/)).toEqual(liveSegments(dir));
+      expect(counts(open())).toEqual([expected, expected, expected]);
+      expect(filesIn(dir, /\.seg$/)).toEqual(liveSegments(dir));
+    });
+  }
 });
 
 describe("when a checkpoint can't even start", () => {
