@@ -1,0 +1,226 @@
+import { beforeAll, describe, expect, test } from "bun:test";
+import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tempDir } from "./helpers.ts";
+
+/**
+ * Checks the tests, not the code. Each mutant is a bug that could plausibly come back, written as
+ * one small change to the source. It is applied to a copy of the project, and the tests named
+ * beside it must then fail. A mutant that survives means those tests no longer guard that line.
+ *
+ * To add one: pick the line a fix depends on, write the broken version, and name the tests that
+ * should notice. If the source text changes, the entry fails with "found 0 times" until updated.
+ */
+interface Mutant {
+  /** The bug, as a sentence. */
+  name: string;
+  file: string;
+  /** Must occur exactly once in the file. */
+  find: string;
+  replace: string;
+  /** The test files that must fail, and optionally the only tests in them worth running. */
+  tests: string[];
+  only?: string;
+}
+
+const MUTANTS: Mutant[] = [
+  {
+    name: "the average is the midpoint of min and max",
+    file: "src/http.ts",
+    find: "avg: count ? sum / count : null,",
+    replace: "avg: count ? (min + max) / 2 : null,",
+    tests: ["tests/server.test.ts"], only: "average",
+  },
+  {
+    name: "top-N ranks by a child's best single source instead of its sum across sources",
+    file: "src/top.ts",
+    find: "this.sums.set(key, (this.sums.get(key) ?? 0) + sum);",
+    replace: "this.sums.set(key, Math.max(this.sums.get(key) ?? -Infinity, sum));",
+    tests: ["tests/aggregation.test.ts"], only: "top-N",
+  },
+  {
+    name: "a month is 30 days long",
+    file: "src/window.ts",
+    find: "end: (start) => monthsFrom(start, 1),",
+    replace: "end: (start) => start + 30 * DAY_MS,",
+    tests: ["tests/aggregation.test.ts"], only: "windows",
+  },
+  {
+    name: "a query also reads files that were already rolled up",
+    file: "src/catalog.ts",
+    find: "if (!s.rolledUp) found.push(s);",
+    replace: "found.push(s);",
+    tests: ["tests/store.test.ts"], only: "seed 1",
+  },
+  {
+    name: "a compacted file forgets that it was rolled up",
+    file: "src/compaction.ts",
+    find: "{ ...output, rolledUp: inputs[0].rolledUp }",
+    replace: "{ ...output, rolledUp: false }",
+    tests: ["tests/invariant.test.ts"],
+  },
+  {
+    name: "room for a batch's hash is made after the batch is logged",
+    file: "src/store.ts",
+    find: "    if (this.deduper.makeRoom(now)) this.stats.earlyRotations++;\n    this.wal?.append(body, format, hash, now);",
+    replace: "    this.wal?.append(body, format, hash, now);\n    if (this.deduper.makeRoom(now)) this.stats.earlyRotations++;",
+    tests: ["tests/dedupe.test.ts", "tests/invariant.test.ts"],
+  },
+  {
+    name: "a batch's hash is remembered before the batch is logged",
+    file: "src/store.ts",
+    find: "    this.wal?.append(body, format, hash, now);\n    this.deduper.add(hash);",
+    replace: "    this.deduper.add(hash);\n    this.wal?.append(body, format, hash, now);",
+    tests: ["tests/invariant.test.ts"],
+  },
+  {
+    name: "a hash set holds one more hash than its limit",
+    file: "src/dedupe.ts",
+    find: "const full = this.current.count >= this.maxHashes;",
+    replace: "const full = this.current.count > this.maxHashes;",
+    tests: ["tests/dedupe.test.ts"],
+  },
+  {
+    name: "the WAL counts a record that was only half written",
+    file: "src/wal.ts",
+    find: "    writeFully(this.fd, record, this.size);\n    this.size += record.length;",
+    replace: "    try { writeFully(this.fd, record, this.size); } finally { this.size += record.length; }",
+    tests: ["tests/invariant.test.ts"],
+  },
+  {
+    name: "a merge's output is deleted when its commit throws, though the manifest may already list it",
+    file: "src/store.ts",
+    find: "        this.catalog.commit({ segments }); // If this throws, the output is kept, as in checkpoint().",
+    replace: "        try { this.catalog.commit({ segments }); } catch (err) { this.catalog.deleteFiles([output.file]); "
+      + "this.pendingMerge = undefined; throw err; }",
+    tests: ["tests/recovery.test.ts", "tests/invariant.test.ts"],
+  },
+  {
+    name: "replay accepts a logged record whose checksum doesn't match",
+    file: "src/wal.ts",
+    find: "if (length === 0 || Deduper.hash(body) !== hash) break;",
+    replace: "if (length === 0) break;",
+    tests: ["tests/recovery.test.ts"], only: "a WAL damaged",
+  },
+  {
+    name: "a checkpoint leaves the WAL floor at the files it just retired",
+    file: "src/store.ts",
+    find: "walFloor: this.activeWals[0],",
+    replace: "walFloor: frozen.wals[0],",
+    tests: ["tests/invariant.test.ts"],
+  },
+  {
+    name: "startup doesn't check that the files the manifest lists are there",
+    file: "src/catalog.ts",
+    find: "    this.checkListedFiles();\n",
+    replace: "",
+    tests: ["tests/recovery.test.ts"], only: "a file the manifest lists",
+  },
+  {
+    name: "a checkpoint trusts the worker even when it read back less log than was acknowledged",
+    file: "src/store.ts",
+    find: "(replayedBytes[i] === frozen.walBytes[i] ? []",
+    replace: "(true ? []",
+    tests: ["tests/recovery.test.ts"], only: "a WAL damaged",
+  },
+  {
+    name: "ingest is unbounded when a checkpoint can't start",
+    file: "src/store.ts",
+    find: "if (!this.frozen && !this.checkpointFailed) return false;",
+    replace: "if (!this.frozen) return false;",
+    tests: ["tests/recovery.test.ts"], only: "can't even start",
+  },
+  {
+    name: "WAL files are written under a name startup doesn't recognize",
+    file: "src/layout.ts",
+    find: "export const walName = (seq: number) => `wal-${seq}.log`;",
+    replace: "export const walName = (seq: number) => `log-${seq}.log`;",
+    tests: ["tests/layout.test.ts"],
+  },
+  {
+    name: "temporary files are written under a name startup doesn't clean up",
+    file: "src/files.ts",
+    find: "const tmp = `${path}.tmp`;",
+    replace: "const tmp = `${path}.temp`;",
+    tests: ["tests/layout.test.ts"],
+  },
+  {
+    name: "a name may be one level deeper than the limit",
+    file: "src/names.ts",
+    find: "if (depth > MAX_NAME_DEPTH) {",
+    replace: "if (depth > MAX_NAME_DEPTH + 1) {",
+    tests: ["tests/input.test.ts"], only: "name depth",
+  },
+  {
+    name: "an hour that comes back in a batch replaces its earlier samples",
+    file: "src/memtable.ts",
+    find: "mergeInto(earlier.aggregates[k], pending[i]!);",
+    replace: "earlier.aggregates[k] = pending[i]!;",
+    tests: ["tests/input.test.ts"], only: "samples in any order",
+  },
+  {
+    name: "the directory lock is a transaction that locks nothing",
+    file: "src/lock.ts",
+    find: 'db.exec("BEGIN IMMEDIATE");',
+    replace: 'db.exec("BEGIN");',
+    tests: ["tests/lock.test.ts"],
+  },
+];
+
+const ROOT = join(import.meta.dir, "..");
+
+/** Runs the chosen tests in a copy of the project, with `mutant` applied if given. */
+async function runTests({ tests, only }: Pick<Mutant, "tests" | "only">, mutant?: Mutant) {
+  const copy = tempDir();
+  for (const part of ["src", "tests", "package.json", "tsconfig.json"]) {
+    cpSync(join(ROOT, part), join(copy, part), { recursive: true });
+  }
+  let found = 1;
+  if (mutant) {
+    const path = join(copy, mutant.file);
+    const source = readFileSync(path, "utf8");
+    found = source.split(mutant.find).length - 1;
+    writeFileSync(path, source.replace(mutant.find, mutant.replace));
+  }
+  const proc = Bun.spawn(["bun", "test", ...tests, ...(only ? ["-t", only] : [])], {
+    cwd: copy, stdout: "pipe", stderr: "pipe",
+  });
+  const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  const output = out + err;
+  return {
+    found,
+    passed: code === 0,
+    ran: Number(/^\s*(\d+) pass$/m.exec(output)?.[1] ?? 0) + Number(/^\s*(\d+) fail$/m.exec(output)?.[1] ?? 0),
+    failed: /^\(fail\) /m.test(output),
+    output,
+  };
+}
+
+type Run = Awaited<ReturnType<typeof runTests>>;
+const selection = ({ tests, only }: Mutant) => `${tests.join(" ")}${only ? ` -t "${only}"` : ""}`;
+
+describe("the tests notice when", () => {
+  const mutated = new Map<Mutant, Promise<Run>>();
+  const unchanged = new Map<string, Promise<Run>>();
+  // All at once: each runs in its own process and its own copy, so the wait is the slowest one.
+  beforeAll(() => {
+    for (const mutant of MUTANTS) {
+      mutated.set(mutant, runTests(mutant, mutant));
+      if (!unchanged.has(selection(mutant))) unchanged.set(selection(mutant), runTests(mutant));
+    }
+  });
+
+  for (const mutant of MUTANTS) {
+    test(mutant.name, async () => {
+      // Without this, a selection that matches no test, or fails for its own reasons, would look like a catch.
+      const control = await unchanged.get(selection(mutant))!;
+      expect([`${selection(mutant)}, unchanged`, control.passed && control.ran > 0, control.passed ? "" : control.output])
+        .toEqual([`${selection(mutant)}, unchanged`, true, ""]);
+      const run = await mutated.get(mutant)!;
+      expect(`found ${run.found} times in ${mutant.file}`).toBe(`found 1 times in ${mutant.file}`);
+      // A test must fail, not merely the run: a mutant that broke loading would prove nothing.
+      expect([selection(mutant), run.failed ? "a test failed" : "no test failed"])
+        .toEqual([selection(mutant), "a test failed"]);
+    }, 120_000);
+  }
+});

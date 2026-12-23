@@ -45,6 +45,11 @@ bun run bench -- --names 10000000 --wal off    # other options are listed in scr
 
 The benchmark starts its own server on a temporary directory and checks the final totals.
 
+Two of the tests guard the others:
+
+- `tests/invariant.test.ts` injects a failure at every step that can fail, with fixed seeds, and checks one rule: a batch is counted if and only if the server accepted it.
+- `tests/mutants.test.ts` reintroduces 20 known bugs one at a time, each in a copy of the project, and fails if the tests named beside a bug still pass. A fix that matters gets an entry there.
+
 ## Settings (environment variables)
 
 | Variable | Default | Meaning |
