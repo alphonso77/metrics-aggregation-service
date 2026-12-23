@@ -145,3 +145,46 @@ describe("the at parameter", () => {
     }
   });
 });
+
+describe("the n parameter", () => {
+  test("must be plain decimal digits", async () => {
+    const c = client();
+    for (const n of ["0x10", "0b11", "1e2", "%205%20", "+5", "5.0", "1_0", "%0A2", "", "-1", "Infinity"]) {
+      const res = await c.get(`/top?window=hour&n=${n}`);
+      expect([n, res.status]).toEqual([n, 400]);
+      expect(res.body.error).toContain("n must be an integer from 1 to 1000");
+    }
+    for (const n of ["0", "1001", "99999999999999999999999"]) {
+      expect([n, (await c.get(`/top?window=hour&n=${n}`)).status]).toEqual([n, 400]);
+    }
+  });
+
+  test("ordinary values are still accepted", async () => {
+    const c = client();
+    await c.post(JSON.stringify(Array.from({ length: 7 }, (_, i) => ({ name: `f/m${i}`, value: i, timestamp: T }))));
+    expect((await c.get(`/top?folder=f&window=hour&at=${T}&n=5`)).body.entries).toHaveLength(5);
+    expect((await c.get(`/top?folder=f&window=hour&at=${T}&n=1000`)).body.entries).toHaveLength(7);
+    expect((await c.get(`/top?folder=f&window=hour&at=${T}&n=1`)).body.entries).toHaveLength(1);
+    expect((await c.get(`/top?folder=f&window=hour&at=${T}`)).body.entries).toHaveLength(7);
+  });
+});
+
+describe("repeated query parameters", () => {
+  const cases: [string, string][] = [
+    ["window", "/stats?metric=a/b&window=hour&window=day"],
+    ["at", `/stats?metric=a/b&window=hour&at=${T}&at=2026-03-11`],
+    ["metric", "/stats?metric=a/b&metric=a/c&window=hour"],
+    ["folder", "/stats?folder=a&folder=b&window=hour"],
+    ["folder", "/top?folder=a&folder=b&window=hour"],
+    ["window", "/top?window=hour&window=hour"],
+    ["n", "/top?window=hour&n=1&n=x"],
+    ["n", "/top?window=hour&n=1&n=1"],
+  ];
+  for (const [name, path] of cases) {
+    test(`${path} is rejected, naming ${name}`, async () => {
+      const res = await client().get(path);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe(`${name} was given more than once`);
+    });
+  }
+});

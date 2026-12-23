@@ -57,8 +57,8 @@ async function postSamples({ store, request }: Context) {
 const mediaType = (contentType: string | null) => contentType?.split(";", 1)[0].trim().toLowerCase();
 
 function getStats({ store, params, now }: Context) {
-  const metric = params.get("metric");
-  const folder = params.get("folder");
+  const metric = single(params, "metric");
+  const folder = single(params, "folder");
   if ((metric === null) === (folder === null)) throw new InputError("pass exactly one of metric or folder");
   const { level, start } = parseWindow(params, now);
   if (metric !== null) validateMetricName(metric);
@@ -76,20 +76,29 @@ function getStats({ store, params, now }: Context) {
 }
 
 async function getTop({ store, params, now }: Context) {
-  const folder = params.get("folder");
+  const folder = single(params, "folder");
   if (folder !== null) validatePath(folder);
   const { level, start } = parseWindow(params, now);
-  const n = Number(params.get("n") ?? DEFAULT_TOP_N);
-  if (!Number.isInteger(n) || n < 1 || n > MAX_TOP_N) throw new InputError(`n must be an integer from 1 to ${MAX_TOP_N}`);
+  const text = single(params, "n");
+  // Digits only: Number() alone would also read "0x10", "1e2" and " 5 ".
+  const n = text === null ? DEFAULT_TOP_N : /^\d+$/.test(text) ? Number(text) : NaN;
+  if (!(n >= 1 && n <= MAX_TOP_N)) throw new InputError(`n must be an integer from 1 to ${MAX_TOP_N}`);
   return { folder, ...describeWindow(level, start), entries: await store.top(folder ?? "", level, start, n) };
 }
 
+/** A repeated parameter is an error: answering for the first one would hide the caller's mistake. */
+function single(params: URLSearchParams, name: string): string | null {
+  const values = params.getAll(name);
+  if (values.length > 1) throw new InputError(`${name} was given more than once`);
+  return values.length === 1 ? values[0] : null;
+}
+
 function parseWindow(params: URLSearchParams, now: number): { level: Level; start: number } {
-  const level = params.get("window");
+  const level = single(params, "window");
   if (!isLevel(level)) {
     throw new InputError(`window must be ${LEVELS.slice(0, -1).join(", ")} or ${LEVELS[LEVELS.length - 1]}`);
   }
-  const at = params.get("at");
+  const at = single(params, "at");
   return { level, start: windowStart(level, at === null ? now : parseAt(at)) };
 }
 
