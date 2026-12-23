@@ -1,13 +1,13 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
-  appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, truncateSync, writeFileSync,
+  appendFileSync, cpSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, truncateSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { FOLDER, METRIC } from "../src/aggregate.ts";
 import * as files from "../src/files.ts";
 import { runJob, type JobRunner } from "../src/jobs.ts";
 import { VERSION, type Manifest } from "../src/manifest.ts";
-import { OverloadedError } from "../src/store.ts";
+import { OverloadedError, type Store } from "../src/store.ts";
 import { DAY_MS, HOUR_MS, LEVELS, windowStart } from "../src/window.ts";
 import { ingest, openStore, tempDir, toJson } from "./helpers.ts";
 
@@ -19,7 +19,7 @@ afterEach(() => mock.restore()); // So a failing test's injected faults don't fa
 const readManifest = (dir: string): Manifest => JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
 const filesIn = (dir: string, pattern: RegExp) => readdirSync(dir).filter((f) => pattern.test(f)).sort();
 const liveSegments = (dir: string) => readManifest(dir).segments.map((s) => s.file).sort();
-const count = (store: ReturnType<typeof openStore>, name = "a/b") => store.aggregate(name, METRIC, "day", DAY).count;
+const count = (store: Store, name = "a/b") => store.aggregate(name, METRIC, "day", DAY).count;
 
 describe("a file the manifest lists", () => {
   /** Two checkpointed hours, so one damaged file leaves the other intact. */
@@ -228,6 +228,99 @@ describe("a manifest commit that keeps failing", () => {
       expect(filesIn(dir, /\.seg$/)).toEqual(liveSegments(dir));
       expect(counts(open())).toEqual([expected, expected, expected]);
       expect(filesIn(dir, /\.seg$/)).toEqual(liveSegments(dir));
+    });
+  }
+});
+
+describe("a commit that throws after the new manifest is already on disk", () => {
+  /**
+   * Makes the directory fsync that follows a manifest rename fail once, after letting `skip`
+   * renames through. It is the one failure that leaves disk with the new manifest and memory
+   * with the old.
+   */
+  function failFsyncAfterManifestRename(dir: string, skip: number) {
+    const real = files.fsyncDirectory;
+    const read = () => readFileSync(join(dir, "manifest.json"), "utf8");
+    let last = read();
+    const fsync = spyOn(files, "fsyncDirectory").mockImplementation((path) => {
+      real(path);
+      if (read() === last) return;
+      last = read();
+      if (skip-- > 0) return;
+      fsync.mockRestore();
+      throw new Error("EIO: fsync failed");
+    });
+  }
+
+  // The samples are 40 days old, so their hour, day and month are closed and merges are due.
+  const AT = T - 40 * DAY_MS;
+  const cases = [
+    { failing: "a checkpoint", skip: 0, act: (store: Store) => store.checkpoint(), other: (store: Store) => store.maintain() },
+    { failing: "a compaction", skip: 0, act: (store: Store) => store.maintain(), other: (store: Store) => store.checkpoint() },
+    { failing: "a rollup", skip: 1, act: (store: Store) => store.maintain(), other: (store: Store) => store.checkpoint() },
+  ];
+
+  for (const { failing, skip, act, other } of cases) {
+    test(`during ${failing} counts every sample exactly once, before and after the retry`, async () => {
+      const dir = tempDir();
+      const open = (from = dir) => openStore({ dir: from, now: () => T }); // A fixed clock keeps retries in their window.
+      /** The directory as a crash at this moment would leave it, opened by a new process. */
+      const restarted = () => {
+        const copy = tempDir();
+        cpSync(dir, copy, { recursive: true });
+        return { store: open(copy), dir: copy };
+      };
+      const values: number[] = [];
+      const send = (store: Store, value: number) => ingest(store, [{ name: "a/b", value, timestamp: AT + value }]);
+      const add = (store: Store, value: number) => {
+        expect(send(store, value).duplicate).toBe(false);
+        values.push(value);
+      };
+      const expectExactlyOnce = (store: Store) => {
+        const expected = { count: values.length, sum: values.reduce((total, value) => total + value, 0) };
+        for (const level of LEVELS) {
+          const { count, sum } = store.aggregate("a/b", METRIC, level, windowStart(level, AT));
+          expect({ level, count, sum }).toEqual({ level, ...expected });
+        }
+        for (const value of values) expect(send(store, value).duplicate).toBe(true); // Retries are still recognized.
+      };
+
+      // Two committed checkpoints, so there is a retry-check snapshot to replace and files to merge.
+      const store = open();
+      for (const value of [1, 2]) {
+        add(store, value);
+        await store.checkpoint();
+      }
+      add(store, 3);
+      const before = readManifest(dir);
+      failFsyncAfterManifestRename(dir, skip);
+      await expect(act(store)).rejects.toThrow("EIO");
+      expect(readManifest(dir).segments).not.toEqual(before.segments);
+      const inMemory = store.status().segments;
+      expect(inMemory.hour.files + inMemory.day.files).toBe(skip === 0 ? 2 : 1); // Memory still has the old one.
+
+      expectExactlyOnce(store);
+      const crashed = restarted();
+      expectExactlyOnce(crashed.store);
+      await crashed.store.checkpoint();
+      await crashed.store.maintain();
+      expectExactlyOnce(crashed.store);
+      expectExactlyOnce(open(crashed.dir));
+
+      // More data arrives and the other kind of commit lands first, from the manifest in memory.
+      add(store, 4);
+      await other(store);
+      expectExactlyOnce(store);
+      expectExactlyOnce(restarted().store);
+
+      await act(store); // The retry.
+      await store.checkpoint();
+      await store.maintain();
+      expectExactlyOnce(store);
+      expect(filesIn(dir, /\.seg$/)).toEqual(liveSegments(dir));
+      const after = restarted();
+      expectExactlyOnce(after.store);
+      expect(filesIn(after.dir, /\.seg$/)).toEqual(liveSegments(after.dir));
     });
   }
 });
