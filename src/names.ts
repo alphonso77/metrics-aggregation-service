@@ -1,6 +1,8 @@
 /** Metric names are paths: one or more folders, then the metric. */
 const MAX_NAME_LENGTH = 1024;
 const MAX_ECHO_LENGTH = 64;
+/** Folders plus the metric. Each level is a node per hour table and a row per file, so depth multiplies a batch's cost. */
+export const MAX_NAME_DEPTH = 32;
 const VALID_PATH = /^[^\/\x00-\x1f\x7f]+(?:\/[^\/\x00-\x1f\x7f]+)*$/;
 
 /** Bad input from the caller. The server turns this into HTTP 400. */
@@ -13,6 +15,21 @@ export function validateMetricName(name: unknown): asserts name is string {
     throw new InputError(`invalid metric name ${quote(name)}: must contain at least one slash (folder/metric-name)`);
   }
   validatePath(name);
+}
+
+/**
+ * For new samples only. Queries and WAL replay skip the depth limit, so names stored before it
+ * existed stay readable.
+ */
+export function validateIngestName(name: unknown): asserts name is string {
+  validateMetricName(name);
+  let depth = 1;
+  for (let slash = name.indexOf("/"); slash >= 0; slash = name.indexOf("/", slash + 1)) depth++;
+  if (depth > MAX_NAME_DEPTH) {
+    throw new InputError(
+      `invalid metric name ${quote(name)}: has ${depth} path segments (folders plus the metric), and the limit is ${MAX_NAME_DEPTH}`,
+    );
+  }
 }
 
 /** Folder paths follow the same rules, but don't need a slash. */

@@ -1,4 +1,4 @@
-import { InputError, validateMetricName } from "./names.ts";
+import { InputError, validateIngestName } from "./names.ts";
 import { HOUR_MS, MAX_TIMESTAMP, MIN_TIMESTAMP, parseIsoTime, windowStart } from "./window.ts";
 
 /** A decoded request. Each distinct name appears once; samples refer to it by index. */
@@ -39,7 +39,7 @@ export function decodeBatch(body: Uint8Array, format: Format): Batch {
  * those batches were already accepted, and a rule added since then must not block a restart.
  */
 export function validateBatch(batch: Batch): void {
-  for (const name of batch.names) validateMetricName(name);
+  for (const name of batch.names) validateIngestName(name);
   const { nameIndex, timestamps, values } = batch;
   const hours = new Set<number>();
   let hour = NaN;

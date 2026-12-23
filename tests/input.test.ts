@@ -1,13 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { BINARY_CONTENT_TYPE } from "../src/batch.ts";
+import { join } from "node:path";
+import { BINARY_CONTENT_TYPE, JSON_FORMAT } from "../src/batch.ts";
+import { Deduper } from "../src/dedupe.ts";
 import { createHandler } from "../src/http.ts";
-import { openStore, toBinary } from "./helpers.ts";
+import { MAX_NAME_DEPTH } from "../src/names.ts";
+import { WalWriter } from "../src/wal.ts";
+import { openStore, tempDir, toBinary, toJson } from "./helpers.ts";
 
 const T = "2026-03-10T14:20:00Z";
 const TS = Date.parse(T);
 
-function client() {
-  const handle = createHandler(openStore());
+function client(dir = tempDir()) {
+  const handle = createHandler(openStore({ dir }));
   const send = async (request: Request) => {
     const res = await handle(request);
     const text = await res.text();
@@ -43,5 +47,59 @@ describe("rejected names in error messages", () => {
     const c = client();
     expect((await c.post(json("latency"))).body.error).toContain('invalid metric name "latency"');
     expect((await c.post(json("a//b"))).body.error).toContain('invalid name "a//b"');
+  });
+});
+
+describe("name depth", () => {
+  const deep = (segments: number) => Array.from({ length: segments }, (_, i) => `s${i}`).join("/");
+
+  test("a name with exactly the most path segments is accepted in both formats and reads back", async () => {
+    const c = client();
+    const name = deep(MAX_NAME_DEPTH);
+    expect(MAX_NAME_DEPTH).toBe(32);
+    expect((await c.post(json(name))).body).toEqual({ accepted: 1, duplicate: false });
+    expect((await c.post(binary(name), BINARY_CONTENT_TYPE)).body).toEqual({ accepted: 1, duplicate: false });
+    expect((await c.get(`/stats?metric=${name}&window=hour&at=${T}`)).body.count).toBe(2);
+    expect((await c.get(`/stats?folder=${deep(MAX_NAME_DEPTH - 1)}&window=hour&at=${T}`)).body.count).toBe(2);
+  });
+
+  test("one segment more is rejected in both formats and changes no state", async () => {
+    const c = client();
+    await c.post(json("a/b"));
+    const before = (await c.get("/status")).body;
+    const name = deep(MAX_NAME_DEPTH + 1);
+    for (const res of [await c.post(json(name)), await c.post(binary(name), BINARY_CONTENT_TYPE)]) {
+      expect(res.status).toBe(400);
+      expect(res.body.error).toContain("has 33 path segments");
+      expect(res.body.error).toContain("the limit is 32");
+    }
+    // One good name beside the deep one: the batch is still all-or-nothing.
+    expect((await c.post(JSON.stringify([
+      { name: "a/c", value: 1, timestamp: T }, { name, value: 1, timestamp: T },
+    ]))).status).toBe(400);
+    const after = (await c.get("/status")).body;
+    expect(after.memoryNodes).toBe(before.memoryNodes);
+    expect([after.batches, after.samples, after.walBytes]).toEqual([before.batches, before.samples, before.walBytes]);
+    expect((await c.get(`/stats?folder=s0&window=hour&at=${T}`)).body.count).toBe(0);
+  });
+
+  test("queries accept deeper paths, so anything already stored stays readable", async () => {
+    const c = client();
+    const name = deep(MAX_NAME_DEPTH + 8);
+    expect((await c.get(`/stats?folder=${name}&window=hour&at=${T}`)).status).toBe(200);
+    expect((await c.get(`/stats?metric=${name}&window=hour&at=${T}`)).status).toBe(200);
+    expect((await c.get(`/top?folder=${name}&window=hour&at=${T}`)).status).toBe(200);
+  });
+
+  test("a deeper name logged before the limit existed is replayed and reads back", async () => {
+    const dir = tempDir();
+    const name = deep(MAX_NAME_DEPTH + 8);
+    const body = toJson([{ name, value: 5, timestamp: TS }]);
+    const wal = new WalWriter(join(dir, "wal-1.log"));
+    wal.append(body, JSON_FORMAT, Deduper.hash(body), TS);
+    await wal.close();
+    const c = client(dir);
+    expect((await c.get(`/stats?metric=${name}&window=hour&at=${T}`)).body.sum).toBe(5);
+    expect((await c.get(`/stats?folder=${deep(MAX_NAME_DEPTH + 7)}&window=hour&at=${T}`)).body.sum).toBe(5);
   });
 });
