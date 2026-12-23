@@ -7,7 +7,7 @@ import { applyMerge, isClosed, planMerge, type Merge } from "./compaction.ts";
 import { Deduper } from "./dedupe.ts";
 import { fsyncDirectory, writeFileAtomic } from "./files.ts";
 import { HotWindows } from "./hot-windows.ts";
-import type { JobRunner } from "./jobs.ts";
+import { writeHourSegments, type JobResult, type JobRunner } from "./jobs.ts";
 import { dedupeName, walName } from "./layout.ts";
 import type { Segment } from "./manifest.ts";
 import { HourTables, type Memtable } from "./memtable.ts";
@@ -44,6 +44,8 @@ export class InconsistentStateError extends Error {}
 interface Frozen {
   tables: HourTables;
   wals: number[];
+  /** The bytes of intact records in each of `wals`: what replaying them must read to rebuild `tables`. */
+  walBytes: number[];
   dedupeFile: string;
   /** Set once they are written. From then on a retry only has the manifest commit left to do. */
   segments?: Segment[];
@@ -69,6 +71,9 @@ export class Store {
   private active = new HourTables();
   /** The files holding everything in `active`. More than one after a restart. */
   private activeWals: number[] = [];
+  /** For each of them replayed at startup, the bytes of intact records in it, and their total. */
+  private readonly replayedBytes = new Map<number, number>();
+  private replayedTotal = 0;
   private wal: WalWriter | undefined;
   private readonly deduper: Deduper;
   /** Still queried until its segments are committed. */
@@ -224,11 +229,11 @@ export class Store {
       const frozen = (this.frozen ??= this.freeze());
       const walFiles = frozen.wals.map(walName);
       if (!frozen.segments) {
-        const segments = await this.runJob({
+        const result = await this.runJob({
           type: "checkpoint", dir: this.dir, seq: this.catalog.allocateSeq(), walFiles,
         });
         if (this.closed) return;
-        frozen.segments = segments;
+        frozen.segments = this.segmentsMatching(frozen, result);
       }
       const oldDedupe = this.catalog.dedupeFile;
       // If this throws, the segments are kept for the retry and not deleted: the failure may have
@@ -250,16 +255,35 @@ export class Store {
     }
   }
 
+  /**
+   * The job's segments, if it rebuilt the frozen tables in full. It reads the WAL files, and if
+   * one was damaged since it was written the job stops there, so its segments lack samples that
+   * were acknowledged. Memory has them all, so the segments are then written from it instead.
+   * That blocks ingest, which is acceptable for something this rare. Bytes are compared and not
+   * rows, because the missing batches may only have added to rows that exist.
+   */
+  private segmentsMatching(frozen: Frozen, { segments, replayedBytes }: JobResult): Segment[] {
+    const damaged = frozen.wals.flatMap((seq, i) => (replayedBytes[i] === frozen.walBytes[i] ? []
+      : [`${walName(seq)} (${replayedBytes[i]} of its ${frozen.walBytes[i]} bytes could be read back)`]));
+    if (damaged.length === 0) return segments;
+    console.error(`damaged since it was written: ${damaged.join(", ")}. Writing this checkpoint from memory instead`);
+    this.catalog.deleteFiles(segments.map((s) => s.file)); // Never committed, so nothing lists them.
+    return writeHourSegments(this.dir, this.catalog.allocateSeq(), frozen.tables);
+  }
+
   private freeze(): Frozen {
     // Snapshot the hashes now: they must cover exactly the WAL files being retired.
     const dedupeFile = dedupeName(this.catalog.allocateSeq());
     writeFileAtomic(join(this.dir, dedupeFile), this.deduper.serialize());
-    const frozen = { tables: this.active, wals: this.activeWals, dedupeFile };
     const oldWal = this.wal!;
+    const walBytes = this.activeWals.map((seq) => this.replayedBytes.get(seq) ?? oldWal.size);
+    const frozen = { tables: this.active, wals: this.activeWals, walBytes, dedupeFile };
     this.openWal(); // Last step that can fail. If it does, the old tables and WAL stay in use.
     oldWal.close().catch((err) => console.error("WAL sync failed:", err));
     this.active = new HourTables();
     this.activeWals = this.activeWals.slice(-1); // Just the one opened above.
+    this.replayedBytes.clear();
+    this.replayedTotal = 0;
     this.lastCheckpointHour = windowStart("hour", this.now());
     return frozen;
   }
@@ -277,7 +301,7 @@ export class Store {
         if (!this.pendingMerge) {
           const merge = planMerge(this.catalog.windows, isSettled);
           if (!merge) break;
-          const [output] = await this.runJob({
+          const { segments: [output] } = await this.runJob({
             type: "merge",
             dir: this.dir,
             seq: this.catalog.allocateSeq(),
@@ -305,8 +329,9 @@ export class Store {
 
   // ---- WAL and lifecycle --------------------------------------------------------------------
 
+  /** Log not yet in segments: what the open WAL holds, plus what a restart replayed from older ones. */
   private get walBytes(): number {
-    return this.wal?.size ?? 0;
+    return this.replayedTotal + (this.wal?.size ?? 0);
   }
 
   /** Changes nothing unless it succeeds: samples in a WAL that isn't tracked would be lost. */
@@ -325,12 +350,14 @@ export class Store {
 
   private replay(seq: number): void {
     const file = walName(seq);
-    const ignored = replayWal(join(this.dir, file), (batch, hash, receivedAt) => {
+    const { replayed, ignored } = replayWal(join(this.dir, file), (batch, hash, receivedAt) => {
       this.active.apply(batch);
       if (this.deduper.makeRoom(receivedAt)) this.stats.earlyRotations++;
       this.deduper.add(hash);
     });
     if (ignored > 0) console.warn(`${file}: ignored ${ignored} bytes after the last intact record`);
+    this.replayedBytes.set(seq, replayed);
+    this.replayedTotal += replayed;
   }
 
   async sync(): Promise<void> {

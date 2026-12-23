@@ -1,8 +1,7 @@
-import type { Job, JobRunner } from "./jobs.ts";
+import type { Job, JobResult, JobRunner } from "./jobs.ts";
 
-type Result = Awaited<ReturnType<JobRunner>>;
 interface Waiting {
-  resolve: (result: Result) => void;
+  resolve: (result: JobResult) => void;
   reject: (err: Error) => void;
 }
 
@@ -26,7 +25,7 @@ export function createWorkerRunner(start: () => Worker = startWorker): JobRunner
     thread.worker.unref();
     thread.worker.onmessage = ({ data }) => {
       const job = thread.waiting.shift();
-      if (job) data.error ? job.reject(new Error(data.error)) : job.resolve(data.segments);
+      if (job) data.error ? job.reject(new Error(data.error)) : job.resolve(data.result);
     };
     thread.worker.onerror = (event) => fail(`worker failed: ${event.message}`);
     thread.worker.addEventListener("close", () => fail("worker exited before finishing its job"));
@@ -34,7 +33,7 @@ export function createWorkerRunner(start: () => Worker = startWorker): JobRunner
     return thread;
   }
 
-  return (job) => new Promise<Result>((resolve, reject) => {
+  return (job) => new Promise<JobResult>((resolve, reject) => {
     const thread = threadFor(job.type);
     thread.waiting.push({ resolve, reject });
     thread.worker.postMessage(job);

@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, truncateSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, truncateSync, writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { FOLDER, METRIC } from "../src/aggregate.ts";
 import * as files from "../src/files.ts";
@@ -7,7 +9,7 @@ import { runJob, type JobRunner } from "../src/jobs.ts";
 import { VERSION, type Manifest } from "../src/manifest.ts";
 import { OverloadedError } from "../src/store.ts";
 import { DAY_MS, HOUR_MS, LEVELS, windowStart } from "../src/window.ts";
-import { ingest, openStore, tempDir } from "./helpers.ts";
+import { ingest, openStore, tempDir, toJson } from "./helpers.ts";
 
 const T = Date.parse("2026-03-10T14:20:00Z");
 const DAY = windowStart("day", T);
@@ -54,6 +56,95 @@ describe("a file the manifest lists", () => {
     expect(() => openStore({ dir })).toThrow(`${dedupe} is missing`);
     renameSync(`${dedupe}.moved`, dedupe);
     expect(count(openStore({ dir }))).toBe(2);
+  });
+});
+
+const sample = (i: number) => [{ name: "a/b", value: 1, timestamp: T + i }];
+
+describe("a WAL damaged after its samples were acknowledged", () => {
+  const RECORD_BYTES = 24 + toJson(sample(0)).length; // Header, then the body. Every sample(i) is the same length.
+
+  /** Changes one byte in the body of the file's nth record. */
+  function damageRecord(path: string, n: number) {
+    const bytes = readFileSync(path);
+    expect(bytes.length % RECORD_BYTES).toBe(0);
+    bytes[n * RECORD_BYTES + 24 + 5] ^= 0xff;
+    writeFileSync(path, bytes);
+  }
+
+  test("loses nothing at the checkpoint, which is written from memory and logs the file", async () => {
+    const dir = tempDir();
+    const store = openStore({ dir });
+    for (let i = 0; i < 100; i++) ingest(store, sample(i));
+    const [wal] = filesIn(dir, /^wal-/);
+    damageRecord(join(dir, wal), 10);
+
+    const error = spyOn(console, "error").mockImplementation(() => {});
+    await store.checkpoint();
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toContain(`${wal} (${10 * RECORD_BYTES} of its ${100 * RECORD_BYTES} bytes`);
+    expect(store.status().memoryNodes).toBe(0); // The checkpoint did commit; the answers below come from files.
+    expect(count(store)).toBe(100);
+    expect(filesIn(dir, /\.seg$/)).toEqual(liveSegments(dir)); // The worker's short segment is gone.
+    expect(filesIn(dir, /^wal-/)).not.toContain(wal);
+
+    const restarted = openStore({ dir });
+    expect(restarted.aggregate("a/b", METRIC, "day", DAY)).toEqual({ min: 1, max: 1, sum: 100, count: 100 });
+    expect(ingest(restarted, sample(50)).duplicate).toBe(true);
+  });
+
+  test("is noticed in a file replayed at startup too", async () => {
+    const dir = tempDir();
+    const crashed = openStore({ dir });
+    for (let i = 0; i < 50; i++) ingest(crashed, sample(i));
+    const [replayed] = filesIn(dir, /^wal-/);
+    const store = openStore({ dir });
+    for (let i = 50; i < 80; i++) ingest(store, sample(i)); // Fewer, so the two files differ in size.
+    damageRecord(join(dir, replayed), 20);
+
+    const error = spyOn(console, "error").mockImplementation(() => {});
+    await store.checkpoint();
+    expect(error.mock.calls.map(([message]) => message)).toEqual([expect.stringContaining(`${replayed} (`)]);
+    expect(error.mock.calls[0][0]).not.toContain(filesIn(dir, /^wal-/).at(-1)!); // The open file is intact.
+    expect(count(store)).toBe(80);
+    expect(count(openStore({ dir }))).toBe(80);
+  });
+
+  test("isn't suspected when the log only ends in a torn record", async () => {
+    const dir = tempDir();
+    const crashed = openStore({ dir });
+    for (let i = 0; i < 50; i++) ingest(crashed, sample(i));
+    appendFileSync(join(dir, filesIn(dir, /^wal-/)[0]), new Uint8Array(40).fill(9));
+    spyOn(console, "warn").mockImplementation(() => {}); // The torn record is reported at startup.
+    const store = openStore({ dir });
+    for (let i = 50; i < 80; i++) ingest(store, sample(i));
+
+    const error = spyOn(console, "error");
+    await store.checkpoint();
+    expect(error).not.toHaveBeenCalled();
+    expect(count(store)).toBe(80);
+    expect(count(openStore({ dir }))).toBe(80);
+  });
+});
+
+describe("log replayed at startup", () => {
+  test("counts toward the WAL limit, so repeated crashes can't pile it up", async () => {
+    const dir = tempDir();
+    const open = () => openStore({ dir, now: () => T, maxWalBytes: 10_000 });
+    const logged = () => filesIn(dir, /^wal-/).reduce((total, file) => total + statSync(join(dir, file)).size, 0);
+    let store = open();
+    let samples = 0;
+    for (const due of [false, true]) {
+      // Each run logs 6 kB, under the limit on its own, and the process dies before any checkpoint.
+      for (const start = logged(); logged() < start + 6000;) ingest(store, sample(samples++));
+      store = open();
+      expect(store.status().walBytes).toBe(logged());
+      expect(store.checkpointDue()).toBe(due);
+    }
+    await store.checkpoint();
+    expect(store.status().walBytes).toBe(0);
+    expect(store.checkpointDue()).toBe(false);
+    expect(count(store)).toBe(samples);
   });
 });
 

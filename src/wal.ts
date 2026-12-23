@@ -56,8 +56,13 @@ export class WalWriter {
   }
 }
 
-/** Replays intact records in order and stops at the first torn one. Returns bytes ignored. */
-export function replayWal(path: string, visit: (batch: Batch, hash: bigint, receivedAt: number) => void): number {
+/**
+ * Replays intact records in order and stops at the first torn one. Returns the bytes of the
+ * records replayed and the bytes ignored after them.
+ */
+export function replayWal(
+  path: string, visit: (batch: Batch, hash: bigint, receivedAt: number) => void,
+): { replayed: number; ignored: number } {
   const fd = openSync(path, "r");
   try {
     const fileSize = fstatSync(fd).size;
@@ -73,7 +78,7 @@ export function replayWal(path: string, visit: (batch: Batch, hash: bigint, rece
       visit(decodeBatch(body, view.getUint32(4, true) as Format), hash, view.getFloat64(16, true));
       position += HEADER_BYTES + length;
     }
-    return fileSize - position;
+    return { replayed: position, ignored: fileSize - position };
   } finally {
     closeSync(fd);
   }
