@@ -73,6 +73,8 @@ export class Store {
 
   private checkpointing = false;
   private maintaining = false;
+  /** Set by close(). A job still running then must change nothing: the directory may have a new owner. */
+  private closed = false;
   private lastCheckpointHour: number;
 
   readonly stats = {
@@ -205,7 +207,7 @@ export class Store {
    * WAL and write them as segments. Safe to retry: nothing changes until the manifest commit.
    */
   async checkpoint(): Promise<void> {
-    if (this.checkpointing || !this.walEnabled) return;
+    if (this.checkpointing || !this.walEnabled || this.closed) return;
     if (!this.frozen && this.active.byHour.size === 0) return;
     this.checkpointing = true;
     try {
@@ -214,6 +216,7 @@ export class Store {
       const segments = await this.runJob({
         type: "checkpoint", dir: this.dir, seq: this.catalog.allocateSeq(), walFiles,
       });
+      if (this.closed) return;
       const oldDedupe = this.catalog.dedupeFile;
       this.catalog.commit({
         walFloor: this.activeWals[0],
@@ -246,7 +249,7 @@ export class Store {
 
   /** Runs merges until none are needed. */
   async maintain(): Promise<void> {
-    if (this.maintaining) return;
+    if (this.maintaining || this.closed) return;
     this.maintaining = true;
     try {
       const isSettled = (level: Level, start: number) =>
@@ -262,6 +265,7 @@ export class Store {
           level: merge.level,
           start: merge.start,
         });
+        if (this.closed) return;
         const { segments, obsolete } = applyMerge(this.catalog.segments, merge, output);
         this.catalog.commit({ segments });
         this.catalog.deleteFiles(obsolete);
@@ -307,7 +311,10 @@ export class Store {
     await this.wal?.sync();
   }
 
+  /** Doesn't wait for a running checkpoint or merge; it is abandoned, as if the process had stopped. */
   async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
     await this.wal?.close();
     this.catalog.close();
   }

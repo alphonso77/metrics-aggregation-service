@@ -2,8 +2,9 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { readdirSync, readFileSync, renameSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { METRIC } from "../src/aggregate.ts";
+import { runJob, type JobRunner } from "../src/jobs.ts";
 import { VERSION, type Manifest } from "../src/manifest.ts";
-import { HOUR_MS, windowStart } from "../src/window.ts";
+import { DAY_MS, HOUR_MS, windowStart } from "../src/window.ts";
 import { ingest, openStore, tempDir } from "./helpers.ts";
 
 const T = Date.parse("2026-03-10T14:20:00Z");
@@ -48,6 +49,86 @@ describe("a file the manifest lists", () => {
     expect(() => openStore({ dir })).toThrow(`${dedupe} is missing`);
     renameSync(`${dedupe}.moved`, dedupe);
     expect(count(openStore({ dir }))).toBe(2);
+  });
+});
+
+describe("close() while a job is running", () => {
+  /** Stands in for a worker that is still busy: the first job starts only when released. */
+  function heldJobs() {
+    let held = true;
+    let start = () => {};
+    const run: JobRunner = async (job) => {
+      if (held) await new Promise<void>((resolve) => (start = resolve));
+      return runJob(job);
+    };
+    const release = () => {
+      held = false;
+      start();
+    };
+    return { run, release };
+  }
+
+  test("a checkpoint that finishes afterward commits and deletes nothing", async () => {
+    const dir = tempDir();
+    const jobs = heldJobs();
+    const closed = openStore({ dir, runJob: jobs.run });
+    ingest(closed, [{ name: "a/b", value: 5, timestamp: T }]);
+    const checkpoint = closed.checkpoint();
+    await closed.close();
+
+    const store = openStore({ dir });
+    ingest(store, [{ name: "a/b", value: 6, timestamp: T }]);
+    const manifest = readManifest(dir);
+    const files = readdirSync(dir);
+    jobs.release();
+    await checkpoint;
+    expect(closed.stats.checkpoints).toBe(0);
+    expect(readManifest(dir)).toEqual(manifest);
+    expect(readdirSync(dir)).toEqual(expect.arrayContaining(files));
+    await store.checkpoint();
+    expect(count(store)).toBe(2);
+    expect(count(openStore({ dir }))).toBe(2);
+  });
+
+  test("a merge that finishes afterward commits and deletes nothing", async () => {
+    const dir = tempDir();
+    const jobs = heldJobs();
+    let clock = T;
+    const setup = openStore({ dir, now: () => clock });
+    for (const value of [5, 6]) {
+      ingest(setup, [{ name: "a/b", value, timestamp: T }]);
+      await setup.checkpoint();
+    }
+    await setup.close();
+    clock += 2 * DAY_MS; // The hour is closed now, so its two files are due to be merged.
+
+    const closed = openStore({ dir, now: () => clock, runJob: jobs.run });
+    const merge = closed.maintain();
+    await closed.close();
+    const store = openStore({ dir, now: () => clock });
+    const manifest = readManifest(dir);
+    const files = readdirSync(dir);
+    jobs.release();
+    await merge;
+    expect(closed.stats.merges).toBe(0);
+    expect(readManifest(dir)).toEqual(manifest);
+    expect(readdirSync(dir)).toEqual(expect.arrayContaining(files));
+    expect(count(store)).toBe(2);
+    await store.maintain();
+    expect(count(store)).toBe(2);
+    expect(count(openStore({ dir, now: () => clock }))).toBe(2);
+  });
+
+  test("a checkpoint or merge asked for afterward does nothing", async () => {
+    const dir = tempDir();
+    const store = openStore({ dir });
+    ingest(store, [{ name: "a/b", value: 5, timestamp: T }]);
+    await store.close();
+    await store.close();
+    const files = readdirSync(dir);
+    await store.checkpoint();
+    await store.maintain();
+    expect(readdirSync(dir)).toEqual(files);
   });
 });
 
