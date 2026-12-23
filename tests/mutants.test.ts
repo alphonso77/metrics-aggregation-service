@@ -201,12 +201,23 @@ function stop(proc: Bun.Subprocess): void {
     proc.kill("SIGKILL"); // The group is already gone, or was never made.
   }
 }
-process.on("exit", () => going.forEach(stop)); // They are detached, so nothing else would end them.
+/** The project copies that exist right now. */
+const copies = new Set<string>();
+
+// A detached run gets no Ctrl-C from the terminal, and `bun test` emits no "exit", so end them here.
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  process.on(signal, () => {
+    going.forEach(stop);
+    for (const copy of copies) rmSync(copy, { recursive: true, force: true });
+    process.exit(1);
+  });
+}
 
 /** Runs one test file in a copy of the project, with `mutant` applied if given. */
 async function runTests(file: string, only: string | undefined, mutant?: Mutant): Promise<Run> {
   if (over) return { found: 1, outcome: "ran nothing", output: "" };
   const copy = tempDir();
+  copies.add(copy);
   try {
     for (const part of ["src", "tests", "package.json", "tsconfig.json"]) {
       cpSync(join(ROOT, part), join(copy, part), { recursive: true });
@@ -239,6 +250,7 @@ async function runTests(file: string, only: string | undefined, mutant?: Mutant)
     return { found, outcome, output };
   } finally {
     rmSync(copy, { recursive: true, force: true });
+    copies.delete(copy);
   }
 }
 
