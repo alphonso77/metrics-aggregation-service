@@ -79,3 +79,22 @@ test("the server refuses to start on an invalid setting, before it touches the d
   expect(errors).toContain("MAX_NODES must be a whole number from 1 to ");
   expect(existsSync(dir)).toBe(false);
 });
+
+test("MAX_DEDUPE_HASHES reaches the retry check of the real server", async () => {
+  const proc = Bun.spawn(["bun", "src/server.ts"], {
+    env: { ...process.env, DATA_DIR: tempDir(), PORT: "0", MAX_DEDUPE_HASHES: "2" }, stdout: "pipe", stderr: "pipe",
+  });
+  try {
+    const { value } = await proc.stdout.getReader().read();
+    const url = /http\S+/.exec(new TextDecoder().decode(value))![0];
+    for (let i = 0; i < 5; i++) {
+      const body = JSON.stringify({ name: "a/b", value: i, timestamp: "2026-03-10T14:20:00Z" });
+      expect((await fetch(`${url}samples`, { method: "POST", body })).status).toBe(200);
+    }
+    const status = await (await fetch(`${url}status`)).json() as { earlyRotations: number };
+    expect(status.earlyRotations).toBe(2); // Sets of two: the third and the fifth batch each found a full one.
+  } finally {
+    proc.kill();
+    await proc.exited;
+  }
+});
