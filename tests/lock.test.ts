@@ -1,9 +1,12 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { lockDirectory } from "../src/lock.ts";
+import { lockDirectory, tryFromAnotherProcess } from "../src/lock.ts";
 import { tempDir } from "./helpers.ts";
+
+// These use the temporary directory's file system. To check another one, such as a folder shared
+// into a container, run them with TMPDIR set to a directory on it.
 
 interface Child {
   proc: Bun.Subprocess;
@@ -120,4 +123,64 @@ test("an old pid file whose process is still running refuses, and holds nothing 
   expect(existsSync(join(dir, "LOCK"))).toBe(true);
   await kill(older);
   lockDirectory(dir)();
+});
+
+test("a try from another process is refused while the lock is held, and gets it otherwise", () => {
+  const dir = tempDir();
+  const path = join(dir, "directory.lock");
+  const unlock = lockDirectory(dir);
+  expect(tryFromAnotherProcess(path)).toBe("refused");
+  unlock();
+  // To the other process, this is also what a file system that doesn't enforce the lock looks like.
+  expect(tryFromAnotherProcess(path)).toBe("locked");
+  lockDirectory(dir)(); // And it left nothing held.
+});
+
+test("a refused second attempt from the same process leaves the first lock held against other processes", () => {
+  const dir = tempDir();
+  const unlock = lockDirectory(dir);
+  expect(() => lockDirectory(dir)).toThrow(`${dir} is in use`);
+  // Had the attempt opened and closed the lock file itself, the kernel would have dropped the lock.
+  expect(tryFromAnotherProcess(join(dir, "directory.lock"))).toBe("refused");
+  unlock();
+});
+
+test("a file system that grants the lock twice gets a warning at startup, and the server still starts", () => {
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const dir = tempDir();
+    const asked: string[] = [];
+    lockDirectory(dir, (path) => (asked.push(path), "locked"))();
+    expect(asked).toEqual([join(dir, "directory.lock")]);
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([expect.stringContaining(
+      `Nothing stops a second server from using ${dir}`,
+    )]);
+    warn.mockClear();
+    lockDirectory(dir)(); // The real file system here does enforce it.
+    lockDirectory(dir, () => "unknown")(); // No answer isn't evidence.
+    expect(warn).not.toHaveBeenCalled();
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+/** A directory whose path is exactly `bytes` long. */
+function dirWithPathOf(bytes: number): string {
+  let dir = tempDir();
+  while (dir.length < bytes) {
+    const left = bytes - dir.length - 1;
+    dir += "/" + "x".repeat(left <= 200 ? left : left === 201 ? 199 : 200); // Never leaves a bare "/" for last.
+  }
+  if (dir.length !== bytes || dir.endsWith("/")) throw new Error(`can't make a path of ${bytes} bytes from here`);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+// SQLite's own path limit is below the file system's only on Linux (macOS took 990 bytes).
+test.skipIf(process.platform !== "linux")("on Linux, a data directory path too long for the lock is named as the reason", () => {
+  lockDirectory(dirWithPathOf(489))();
+  const dir = dirWithPathOf(490);
+  expect(() => lockDirectory(dir)).toThrow(
+    `The data directory's path is 490 bytes long (${dir}), and the lock on it works up to 489 bytes: use a shorter path`,
+  );
 });
