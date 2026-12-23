@@ -1,4 +1,4 @@
-import { InputError, validateMetricName } from "./names.ts";
+import { InputError, validateIngestName } from "./names.ts";
 import { HOUR_MS, MAX_TIMESTAMP, MIN_TIMESTAMP, parseIsoTime, windowStart } from "./window.ts";
 
 /** A decoded request. Each distinct name appears once; samples refer to it by index. */
@@ -39,7 +39,7 @@ export function decodeBatch(body: Uint8Array, format: Format): Batch {
  * those batches were already accepted, and a rule added since then must not block a restart.
  */
 export function validateBatch(batch: Batch): void {
-  for (const name of batch.names) validateMetricName(name);
+  for (const name of batch.names) validateIngestName(name);
   const { nameIndex, timestamps, values } = batch;
   const hours = new Set<number>();
   let hour = NaN;
@@ -62,6 +62,10 @@ export function validateBatch(batch: Batch): void {
 /** Accepts one sample object or an array: {"name", "value", "timestamp"}. */
 function decodeJson(body: Uint8Array): Batch {
   let parsed: unknown;
+  // No JSON starts with these bytes, and "not valid UTF-8" wouldn't say what to change.
+  if (body.length >= 4 && new DataView(body.buffer, body.byteOffset).getUint32(0, true) === MAGIC) {
+    throw new InputError(`body is a binary batch: send it with Content-Type: ${BINARY_CONTENT_TYPE}`);
+  }
   const text = decodeText(body);
   try {
     parsed = JSON.parse(text);

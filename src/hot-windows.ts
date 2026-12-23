@@ -7,17 +7,26 @@ export class HotWindows {
   private readonly slowQueries = new Map<string, number>();
   private slowSince = 0;
   private readonly hot = new Map<string, { level: Level; start: number }>();
+  /** Windows compaction has already done all it will for, with the file count it left. */
+  private readonly compacted = new Map<string, number>();
 
   constructor(private readonly maxFiles: number, private readonly maxQueries: number) {}
 
   /** Counts a query that read this many files. Returns true if that made the window hot. */
   record(level: Level, start: number, files: number, now: number): boolean {
-    if (files <= this.maxFiles) return false;
+    const key = windowKey(level, start);
+    if (files <= this.maxFiles) {
+      this.compacted.delete(key);
+      return false;
+    }
+    // The planner keeps some files apart on purpose, so a window can stay over the limit after
+    // compaction. Flagging it again would only repeat the warning; wait until its files change.
+    if (this.compacted.get(key) === files) return false;
+    this.compacted.delete(key);
     if (now - this.slowSince >= PERIOD_MS) {
       this.slowQueries.clear();
       this.slowSince = now;
     }
-    const key = windowKey(level, start);
     const count = (this.slowQueries.get(key) ?? 0) + 1;
     this.slowQueries.set(key, count);
     if (count < this.maxQueries || this.hot.has(key)) return false;
@@ -38,9 +47,15 @@ export class HotWindows {
     return false;
   }
 
-  /** Call once hot windows are compacted. Other windows keep their counts, which are per minute. */
-  clearHot(): void {
-    for (const key of this.hot.keys()) this.slowQueries.delete(key);
+  /**
+   * Call once hot windows are compacted, with how many files a query of each now reads.
+   * Other windows keep their counts, which are per minute.
+   */
+  clearHot(filesLeft: (level: Level, start: number) => number): void {
+    for (const [key, { level, start }] of this.hot) {
+      this.slowQueries.delete(key);
+      this.compacted.set(key, filesLeft(level, start));
+    }
     this.hot.clear();
   }
 }

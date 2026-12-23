@@ -27,7 +27,15 @@ export interface MergeJob {
 }
 
 export type Job = CheckpointJob | MergeJob;
-export type JobRunner = (job: Job) => Promise<Segment[]>;
+
+export interface JobResult {
+  /** The files written: one per hour for a checkpoint, one for a merge. */
+  segments: Segment[];
+  /** For a checkpoint, the bytes of intact records replayed from each of `walFiles`, in order. */
+  replayedBytes: number[];
+}
+
+export type JobRunner = (job: Job) => Promise<JobResult>;
 
 function writeSegment(dir: string, level: Level, start: number, seq: number, rows: Iterable<Row>): Segment {
   const file = segmentName(level, start, seq);
@@ -45,27 +53,35 @@ function writeSegment(dir: string, level: Level, start: number, seq: number, row
   return { file, level, start, rows: writer.rows, bytes: writer.bytes, rolledUp: false };
 }
 
+/** One sorted segment per hour. */
+export function writeHourSegments(dir: string, seq: number, tables: HourTables): Segment[] {
+  const segments: Segment[] = [];
+  try {
+    for (const [hour, table] of tables.byHour) {
+      segments.push(writeSegment(dir, "hour", hour, seq, table.sortedRows()));
+    }
+  } catch (err) {
+    // Retries write new files, so leaving these behind would fill the disk.
+    for (const s of segments) rmSync(join(dir, s.file), { force: true });
+    throw err;
+  }
+  return segments;
+}
+
 /** Synchronous on purpose: it runs in a worker thread, away from ingest. */
-export function runJob(job: Job): Segment[] {
+export function runJob(job: Job): JobResult {
   if (job.type === "checkpoint") {
     const tables = new HourTables();
-    for (const file of job.walFiles) replayWal(join(job.dir, file), (batch) => tables.apply(batch));
-    const segments: Segment[] = [];
-    try {
-      for (const [hour, table] of tables.byHour) {
-        segments.push(writeSegment(job.dir, "hour", hour, job.seq, table.sortedRows()));
-      }
-    } catch (err) {
-      // Retries write new files, so leaving these behind would fill the disk.
-      for (const s of segments) rmSync(join(job.dir, s.file), { force: true });
-      throw err;
-    }
-    return segments;
+    const replayedBytes = job.walFiles.map(
+      (file) => replayWal(join(job.dir, file), (batch) => tables.apply(batch)).replayed,
+    );
+    return { segments: writeHourSegments(job.dir, job.seq, tables), replayedBytes };
   }
   const readers: SegmentReader[] = [];
   try {
     for (const file of job.inputs) readers.push(new SegmentReader(join(job.dir, file)));
-    return [writeSegment(job.dir, job.level, job.start, job.seq, mergeSorted(readers.map((r) => r.rows())))];
+    const rows = mergeSorted(readers.map((r) => r.rows()));
+    return { segments: [writeSegment(job.dir, job.level, job.start, job.seq, rows)], replayedBytes: [] };
   } finally {
     for (const reader of readers) reader.release();
   }

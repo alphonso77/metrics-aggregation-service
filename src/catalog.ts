@@ -1,8 +1,8 @@
-import { mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { fsyncDirectory } from "./files.ts";
-import { isManagedName, walSeq } from "./layout.ts";
-import { loadManifest, saveManifest, type Manifest, type Segment } from "./manifest.ts";
+import { isManagedName, MANIFEST_NAME, walSeq } from "./layout.ts";
+import { loadManifest, saveManifest, VERSION, type Manifest, type Segment } from "./manifest.ts";
 import { SegmentReader } from "./segment.ts";
 import { LEVELS, levelsBelow, windowEnd, windowKey, type Level } from "./window.ts";
 
@@ -18,6 +18,7 @@ export class SegmentCatalog {
   constructor(private readonly dir: string) {
     mkdirSync(dir, { recursive: true });
     this.manifest = loadManifest(dir);
+    this.checkListedFiles();
     this.nextSeq = this.manifest.nextSeq;
     this.indexSegments();
   }
@@ -46,16 +47,19 @@ export class SegmentCatalog {
     const wals: number[] = [];
     for (const file of readdirSync(this.dir)) {
       const seq = walSeq(file);
-      if (seq !== undefined && seq >= this.manifest.walFloor) wals.push(seq);
+      const pending = seq !== undefined && seq >= this.manifest.walFloor;
+      if (pending) this.nextSeq = Math.max(this.nextSeq, seq + 1);
+      // An empty WAL is a start that took no writes. Kept, every such start would add one more to replay.
+      if (pending && statSync(join(this.dir, file)).size > 0) wals.push(seq);
       else if (seq !== undefined || (isManagedName(file) && !live.has(file))) this.deleteFiles([file]);
     }
-    for (const seq of wals) this.nextSeq = Math.max(this.nextSeq, seq + 1);
     return wals.sort((a, b) => a - b);
   }
 
   /** Atomic: after a crash, either all of the change is visible or none of it. */
   commit(change: Partial<Pick<Manifest, "walFloor" | "dedupeFile" | "segments">>): void {
-    const next = { ...this.manifest, ...change, nextSeq: this.nextSeq };
+    // This server's version, not the loaded one: an older server must refuse what is written from here on.
+    const next = { ...this.manifest, ...change, version: VERSION, nextSeq: this.nextSeq };
     fsyncDirectory(this.dir); // New segment files must be durable before anything refers to them.
     saveManifest(this.dir, next);
     this.manifest = next;
@@ -113,6 +117,24 @@ export class SegmentCatalog {
 
   close(): void {
     for (const file of [...this.readers.keys()]) this.dropReader(file);
+  }
+
+  /**
+   * Refuses to start if a listed file is missing or cut short. Carrying on would fail every query
+   * and merge that needs the file, forever, and nothing here can rebuild it.
+   */
+  private checkListedFiles(): void {
+    const size = (file: string) => statSync(join(this.dir, file), { throwIfNoEntry: false })?.size;
+    const refuse = (file: string, problem: string) => new Error(
+      `${join(this.dir, file)} ${problem}, but ${MANIFEST_NAME} lists it; restore it from a backup`,
+    );
+    for (const { file, bytes } of this.manifest.segments) {
+      const found = size(file);
+      if (found === undefined) throw refuse(file, "is missing");
+      if (found !== bytes) throw refuse(file, `is ${found} bytes instead of ${bytes}`);
+    }
+    const { dedupeFile } = this.manifest;
+    if (dedupeFile && size(dedupeFile) === undefined) throw refuse(dedupeFile, "is missing");
   }
 
   private dropReader(file: string): void {

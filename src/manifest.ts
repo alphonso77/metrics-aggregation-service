@@ -20,7 +20,7 @@ export interface Segment {
  * commit point: files it doesn't mention are leftovers from a crash and get deleted.
  */
 export interface Manifest {
-  /** Raise when older code could misread the data directory. Manifests without one are version 1. */
+  /** The newest code that has written the directory. Manifests without one are version 1. */
   version: number;
   nextSeq: number;
   /** WAL files numbered below this are already in segments. */
@@ -29,7 +29,8 @@ export interface Manifest {
   segments: Segment[];
 }
 
-const VERSION = 1;
+/** Raise when older code could misread the data directory. */
+export const VERSION = 1;
 
 /** Also creates the manifest of a new directory, so that a missing one always means it was lost. */
 export function loadManifest(dir: string): Manifest {

@@ -1,14 +1,15 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { emptyAggregate, mergeInto, type Aggregate, type Kind } from "./aggregate.ts";
 import { decodeBatch, validateBatch, type Format } from "./batch.ts";
 import { SegmentCatalog } from "./catalog.ts";
-import { applyMerge, isClosed, planMerge } from "./compaction.ts";
+import { applyMerge, isClosed, planMerge, type Merge } from "./compaction.ts";
 import { Deduper } from "./dedupe.ts";
 import { fsyncDirectory, writeFileAtomic } from "./files.ts";
 import { HotWindows } from "./hot-windows.ts";
-import type { JobRunner } from "./jobs.ts";
+import { writeHourSegments, type JobResult, type JobRunner } from "./jobs.ts";
 import { dedupeName, walName } from "./layout.ts";
+import type { Segment } from "./manifest.ts";
 import { HourTables, type Memtable } from "./memtable.ts";
 import { splitPath } from "./names.ts";
 import type { SegmentReader } from "./segment.ts";
@@ -23,6 +24,8 @@ export interface StoreOptions {
   /** Checkpoint when the WAL or the in-memory tables reach these sizes. */
   maxWalBytes?: number;
   maxNodes?: number;
+  /** Each of the two retry-check hash sets rotates early once it holds this many hashes. */
+  maxDedupeHashes?: number;
   /** A query reading more files than this counts as slow for its window... */
   hotFiles?: number;
   /** ...and this many slow queries within a minute trigger compaction of that window. */
@@ -41,7 +44,11 @@ export class InconsistentStateError extends Error {}
 interface Frozen {
   tables: HourTables;
   wals: number[];
+  /** The bytes of intact records in each of `wals`: what replaying them must read to rebuild `tables`. */
+  walBytes: number[];
   dedupeFile: string;
+  /** Set once they are written. From then on a retry only has the manifest commit left to do. */
+  segments?: Segment[];
 }
 
 const QUERY_SLICE_MS = 5;
@@ -64,16 +71,27 @@ export class Store {
   private active = new HourTables();
   /** The files holding everything in `active`. More than one after a restart. */
   private activeWals: number[] = [];
+  /** For each of them replayed at startup, the bytes of intact records in it, and their total. */
+  private readonly replayedBytes = new Map<number, number>();
+  private replayedTotal = 0;
   private wal: WalWriter | undefined;
   private readonly deduper: Deduper;
   /** Still queried until its segments are committed. */
   private frozen: Frozen | undefined;
+  /** A merge whose output is written but not committed yet, because the manifest commit failed. */
+  private pendingMerge: { merge: Merge; output: Segment } | undefined;
 
   private checkpointing = false;
+  /** The last attempt threw, whether or not it got as far as freezing the tables. */
+  private checkpointFailed = false;
   private maintaining = false;
+  /** Set by close(). A job still running then must change nothing: the directory may have a new owner. */
+  private closed = false;
   private lastCheckpointHour: number;
 
-  readonly stats = { samples: 0, batches: 0, duplicates: 0, checkpoints: 0, merges: 0, hotCompactions: 0 };
+  readonly stats = {
+    samples: 0, batches: 0, duplicates: 0, checkpoints: 0, merges: 0, hotCompactions: 0, earlyRotations: 0,
+  };
 
   constructor(options: StoreOptions) {
     this.dir = options.dir;
@@ -87,7 +105,9 @@ export class Store {
 
     this.catalog = new SegmentCatalog(this.dir);
     const { dedupeFile } = this.catalog;
-    this.deduper = dedupeFile ? Deduper.deserialize(readFileSync(join(this.dir, dedupeFile))) : new Deduper();
+    this.deduper = dedupeFile
+      ? Deduper.deserialize(readFileSync(join(this.dir, dedupeFile)), options.maxDedupeHashes)
+      : new Deduper(options.maxDedupeHashes);
     this.activeWals = this.catalog.recover();
     for (const seq of this.activeWals) this.replay(seq);
     if (this.walEnabled) this.openWal();
@@ -106,8 +126,10 @@ export class Store {
     const batch = decodeBatch(body, format);
     validateBatch(batch);
     if (this.isOverloaded()) throw new OverloadedError("checkpointing can't keep up; retry shortly");
+    // Before the batch is logged: an error after that would leave it counted but answered as failed.
+    if (this.deduper.makeRoom(now)) this.stats.earlyRotations++;
     this.wal?.append(body, format, hash, now);
-    this.deduper.add(hash, now); // It's in the WAL now, so a retry must not add it again.
+    this.deduper.add(hash); // It's in the WAL now, so a retry must not add it again. This can't fail.
     try {
       this.active.apply(batch);
     } catch (err) {
@@ -120,7 +142,9 @@ export class Store {
 
   /** A checkpoint is still running and the tables that replaced its own are already twice the limit. */
   private isOverloaded(): boolean {
-    if (!this.frozen) return false;
+    // Or the last attempt failed, perhaps before it could swap the tables, and they are twice the
+    // limit. With neither, a burst between two checkpoints is let through.
+    if (!this.frozen && !this.checkpointFailed) return false;
     return this.active.nodeCount >= 2 * this.maxNodes || this.walBytes >= 2 * this.maxWalBytes;
   }
 
@@ -194,72 +218,116 @@ export class Store {
 
   /**
    * Swaps in empty tables and a new WAL, then has the worker rebuild the old tables from the old
-   * WAL and write them as segments. Safe to retry: nothing changes until the manifest commit.
+   * WAL and write them as segments. Safe to retry: nothing changes until the manifest commit,
+   * and a retry redoes only the steps that haven't succeeded.
    */
   async checkpoint(): Promise<void> {
-    if (this.checkpointing || !this.walEnabled) return;
+    if (this.checkpointing || !this.walEnabled || this.closed) return;
     if (!this.frozen && this.active.byHour.size === 0) return;
     this.checkpointing = true;
     try {
       const frozen = (this.frozen ??= this.freeze());
       const walFiles = frozen.wals.map(walName);
-      const segments = await this.runJob({
-        type: "checkpoint", dir: this.dir, seq: this.catalog.allocateSeq(), walFiles,
-      });
+      if (!frozen.segments) {
+        const result = await this.runJob({
+          type: "checkpoint", dir: this.dir, seq: this.catalog.allocateSeq(), walFiles,
+        });
+        if (this.closed) return;
+        frozen.segments = this.segmentsMatching(frozen, result);
+      }
       const oldDedupe = this.catalog.dedupeFile;
+      // If this throws, the segments are kept for the retry and not deleted: the failure may have
+      // come after the new manifest replaced the old one on disk, and then it lists them.
       this.catalog.commit({
         walFloor: this.activeWals[0],
         dedupeFile: frozen.dedupeFile,
-        segments: [...this.catalog.segments, ...segments],
+        segments: [...this.catalog.segments, ...frozen.segments],
       });
       this.frozen = undefined; // Same tick as the commit, so queries never see data twice.
+      this.checkpointFailed = false;
       this.stats.checkpoints++;
       this.catalog.deleteFiles(oldDedupe ? [...walFiles, oldDedupe] : walFiles);
+    } catch (err) {
+      this.checkpointFailed = true;
+      throw err;
     } finally {
       this.checkpointing = false;
     }
   }
 
+  /**
+   * The job's segments, if it rebuilt the frozen tables in full. It reads the WAL files, and if
+   * one was damaged since it was written the job stops there, so its segments lack samples that
+   * were acknowledged. Memory has them all, so the segments are then written from it instead.
+   * That blocks ingest, which is acceptable for something this rare. Bytes are compared and not
+   * rows, because the missing batches may only have added to rows that exist.
+   */
+  private segmentsMatching(frozen: Frozen, { segments, replayedBytes }: JobResult): Segment[] {
+    const damaged = frozen.wals.flatMap((seq, i) => (replayedBytes[i] === frozen.walBytes[i] ? []
+      : [`${walName(seq)} (${replayedBytes[i]} of its ${frozen.walBytes[i]} bytes could be read back)`]));
+    if (damaged.length === 0) return segments;
+    console.error(`damaged since it was written: ${damaged.join(", ")}. Writing this checkpoint from memory instead`);
+    this.catalog.deleteFiles(segments.map((s) => s.file)); // Never committed, so nothing lists them.
+    return writeHourSegments(this.dir, this.catalog.allocateSeq(), frozen.tables);
+  }
+
   private freeze(): Frozen {
     // Snapshot the hashes now: they must cover exactly the WAL files being retired.
     const dedupeFile = dedupeName(this.catalog.allocateSeq());
-    writeFileAtomic(join(this.dir, dedupeFile), this.deduper.serialize());
-    const frozen = { tables: this.active, wals: this.activeWals, dedupeFile };
     const oldWal = this.wal!;
-    this.openWal(); // Last step that can fail. If it does, the old tables and WAL stay in use.
+    const walBytes = this.activeWals.map((seq) => this.replayedBytes.get(seq) ?? oldWal.size);
+    const frozen = { tables: this.active, wals: this.activeWals, walBytes, dedupeFile };
+    try {
+      writeFileAtomic(join(this.dir, dedupeFile), this.deduper.serialize());
+      this.openWal(); // Last step that can fail. If it does, the old tables and WAL stay in use.
+    } catch (err) {
+      // The retry writes a new snapshot, so this one would be left until the next start.
+      if (existsSync(join(this.dir, dedupeFile))) this.catalog.deleteFiles([dedupeFile]);
+      throw err;
+    }
     oldWal.close().catch((err) => console.error("WAL sync failed:", err));
     this.active = new HourTables();
     this.activeWals = this.activeWals.slice(-1); // Just the one opened above.
+    this.replayedBytes.clear();
+    this.replayedTotal = 0;
     this.lastCheckpointHour = windowStart("hour", this.now());
     return frozen;
   }
 
   // ---- Compaction and rollups ---------------------------------------------------------------
 
-  /** Runs merges until none are needed. */
+  /** Runs merges until none are needed, starting with one whose commit failed last time. */
   async maintain(): Promise<void> {
-    if (this.maintaining) return;
+    if (this.maintaining || this.closed) return;
     this.maintaining = true;
     try {
       const isSettled = (level: Level, start: number) =>
         isClosed(level, start, this.now()) || this.hotWindows.contains(level, start);
       for (;;) {
-        const merge = planMerge(this.catalog.windows, isSettled);
-        if (!merge) break;
-        const [output] = await this.runJob({
-          type: "merge",
-          dir: this.dir,
-          seq: this.catalog.allocateSeq(),
-          inputs: merge.inputs.map((s) => s.file),
-          level: merge.level,
-          start: merge.start,
-        });
+        if (!this.pendingMerge) {
+          const merge = planMerge(this.catalog.windows, isSettled);
+          if (!merge) break;
+          const { segments: [output] } = await this.runJob({
+            type: "merge",
+            dir: this.dir,
+            seq: this.catalog.allocateSeq(),
+            inputs: merge.inputs.map((s) => s.file),
+            level: merge.level,
+            start: merge.start,
+          });
+          if (this.closed) return;
+          this.pendingMerge = { merge, output };
+        }
+        // Its inputs are all still live: only merges remove segments, and none runs before this
+        // one is committed. Checkpoints may have added some, which applyMerge keeps.
+        const { merge, output } = this.pendingMerge;
         const { segments, obsolete } = applyMerge(this.catalog.segments, merge, output);
-        this.catalog.commit({ segments });
+        this.catalog.commit({ segments }); // If this throws, the output is kept, as in checkpoint().
+        this.pendingMerge = undefined;
         this.catalog.deleteFiles(obsolete);
         this.stats.merges++;
       }
-      this.hotWindows.clearHot();
+      this.hotWindows.clearHot((level, start) => this.catalog.segmentsFor(level, start).length);
     } finally {
       this.maintaining = false;
     }
@@ -267,8 +335,9 @@ export class Store {
 
   // ---- WAL and lifecycle --------------------------------------------------------------------
 
+  /** Log not yet in segments: what the open WAL holds, plus what a restart replayed from older ones. */
   private get walBytes(): number {
-    return this.wal?.size ?? 0;
+    return this.replayedTotal + (this.wal?.size ?? 0);
   }
 
   /** Changes nothing unless it succeeds: samples in a WAL that isn't tracked would be lost. */
@@ -279,6 +348,7 @@ export class Store {
       fsyncDirectory(this.dir);
     } catch (err) {
       wal.close().catch(() => {}); // It's empty.
+      this.catalog.deleteFiles([walName(seq)]);
       throw err;
     }
     this.wal = wal;
@@ -287,18 +357,24 @@ export class Store {
 
   private replay(seq: number): void {
     const file = walName(seq);
-    const ignored = replayWal(join(this.dir, file), (batch, hash, receivedAt) => {
+    const { replayed, ignored } = replayWal(join(this.dir, file), (batch, hash, receivedAt) => {
       this.active.apply(batch);
-      this.deduper.add(hash, receivedAt);
+      if (this.deduper.makeRoom(receivedAt)) this.stats.earlyRotations++;
+      this.deduper.add(hash);
     });
     if (ignored > 0) console.warn(`${file}: ignored ${ignored} bytes after the last intact record`);
+    this.replayedBytes.set(seq, replayed);
+    this.replayedTotal += replayed;
   }
 
   async sync(): Promise<void> {
     await this.wal?.sync();
   }
 
+  /** Doesn't wait for a running checkpoint or merge; it is abandoned, as if the process had stopped. */
   async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
     await this.wal?.close();
     this.catalog.close();
   }

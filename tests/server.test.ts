@@ -75,6 +75,25 @@ describe("query endpoints", () => {
     expect((await c.get(`/top?folder=api&window=day&at=${T}&n=1`)).body.entries[0].path).toBe("api/x");
   });
 
+  test("a metric's average is sum / count, not the midpoint of min and max", async () => {
+    const c = client();
+    await c.post(JSON.stringify([1, 2, 6].map((value) => ({ name: "a/b", value, timestamp: T }))));
+    const { body } = await c.get(`/stats?metric=a/b&window=hour&at=${T}`);
+    expect([body.count, body.min, body.max, body.sum]).toEqual([3, 1, 6, 9]);
+    expect(body.avg).toBe(3); // The midpoint would be 3.5.
+  });
+
+  test("a folder's average weights samples, not metrics", async () => {
+    const c = client();
+    await c.post(JSON.stringify([
+      ...[10, 10, 10].map((value) => ({ name: "f/x", value, timestamp: T })),
+      { name: "f/y", value: 50, timestamp: T },
+    ]));
+    const { body } = await c.get(`/stats?folder=f&window=hour&at=${T}`);
+    expect([body.count, body.sum]).toEqual([4, 80]);
+    expect(body.avg).toBe(20); // The average of the two metrics' averages, and the midpoint, would be 30.
+  });
+
   test("an empty window returns count 0 and nulls", async () => {
     const { body } = await client().get(`/stats?folder=api&window=day&at=${T}`);
     expect([body.count, body.min, body.avg]).toEqual([0, null, null]);

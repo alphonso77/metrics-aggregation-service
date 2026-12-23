@@ -6,9 +6,10 @@ import { JSON_FORMAT } from "../src/batch.ts";
 import { Deduper } from "../src/dedupe.ts";
 import * as files from "../src/files.ts";
 import { runJob } from "../src/jobs.ts";
+import { dedupeName, MANIFEST_NAME, segmentName } from "../src/layout.ts";
 import { Store } from "../src/store.ts";
 import { WalWriter } from "../src/wal.ts";
-import { DAY_MS, HOUR_MS, windowStart, type Level } from "../src/window.ts";
+import { DAY_MS, HOUR_MS, LEVELS, windowStart, type Level } from "../src/window.ts";
 import { ingest, openStore, tempDir, toJson, type Sample } from "./helpers.ts";
 
 const T = Date.parse("2026-03-10T14:20:00Z");
@@ -196,7 +197,10 @@ describe("data directory", () => {
     const dir = tempDir();
     openStore({ dir });
     const others = ["firmware.bin", "notes.tmp", "video.seg"];
-    const leftovers = [`hour-${DAY}-99.seg`, "dedupe-99.bin", "manifest.json.tmp"];
+    const leftovers = [
+      ...LEVELS.map((level) => segmentName(level, windowStart(level, T), 99)),
+      dedupeName(99), `${dedupeName(99)}.tmp`, `${MANIFEST_NAME}.tmp`,
+    ];
     for (const file of [...others, ...leftovers]) writeFileSync(join(dir, file), "x");
     openStore({ dir });
     const left = readdirSync(dir);
