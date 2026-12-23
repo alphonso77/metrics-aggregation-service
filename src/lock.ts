@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { devNull } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const LOCK_NAME = "directory.lock";
@@ -8,6 +9,8 @@ const OLD_LOCK_NAME = "LOCK";
 
 /** The longest lock-file path that Bun's SQLite opens on Linux, measured on Bun 1.5 (see pathTooLong). */
 const LINUX_LOCK_PATH_BYTES = 504;
+/** And the longest that the path may get on the way there, while SQLite follows its symbolic links. */
+const LINUX_PATH_STEP_BYTES = 511;
 
 /** A handle that is garbage-collected is closed, which would drop its lock while the server runs. */
 const held = new Set<Database>();
@@ -30,14 +33,16 @@ const RIVAL = `
  * Asks the kernel the only way that counts. A file lock never refuses the process that holds it,
  * so the attempt has to come from another process. It takes about as long as starting Bun does.
  *
- * It must not run what the server was started with a second time. So it starts in the root
- * directory, away from a bunfig.toml beside the server and any preload it names, and without
- * BUN_OPTIONS, which can name a preload too. Only its last line counts, whatever else prints.
+ * It must not run what the server was started with a second time: a preload could print, fail
+ * or stay alive there, and the answer would be lost. So it gets an empty config in place of any
+ * bunfig.toml, starts in the root directory, and is not given the variables that name a preload.
+ * Only its last line counts, whatever else prints. An answer that is lost anyway is "unknown",
+ * which lockDirectory reports.
  */
 export function tryFromAnotherProcess(path: string): Rival {
   try {
-    const { BUN_OPTIONS: _, ...env } = process.env;
-    const { stdout } = Bun.spawnSync([process.execPath, "-e", RIVAL], {
+    const { BUN_OPTIONS: _, BUN_INSPECT_PRELOAD: __, ...env } = process.env;
+    const { stdout } = Bun.spawnSync([process.execPath, `--config=${devNull}`, "-e", RIVAL], {
       env: { ...env, BUN_BE_BUN: "1", LOCK_PATH: resolve(path) }, // BUN_BE_BUN: for a compiled server.
       cwd: "/", stdout: "pipe", stderr: "ignore", timeout: 10_000,
     });
@@ -59,17 +64,22 @@ export function tryFromAnotherProcess(path: string): Rival {
  *
  * Some file systems grant such a lock to everyone who asks (Docker Desktop's shared folders do),
  * and nothing in this process can tell. So `rival` tries from outside, and if it gets the lock too
- * the server says so and starts anyway: one server on such a directory is still safe.
+ * the server says so and starts anyway: one server on such a directory is still safe. It also
+ * says so when the try gives no answer, so that the check is never off without a trace.
  */
 export function lockDirectory(dir: string, rival: (path: string) => Rival = tryFromAnotherProcess): () => void {
   mkdirSync(dir, { recursive: true });
   const lock = acquire(dir);
   try {
     retireOldLock(dir);
-    if (rival(join(dir, LOCK_NAME)) === "locked") {
+    const answer = rival(join(dir, LOCK_NAME));
+    if (answer === "locked") {
       console.warn(`Nothing stops a second server from using ${dir}: its file system grants the lock on `
         + `${LOCK_NAME} to more than one process at a time (Docker Desktop's shared folders do this). `
         + "Make sure only one server runs on it");
+    } else if (answer === "unknown") {
+      console.warn(`Could not check that the lock on ${LOCK_NAME} keeps a second server out of ${dir}: `
+        + "the process started to try it gave no answer. Make sure only one server runs on it");
     }
   } catch (err) {
     lock.close();
@@ -118,27 +128,33 @@ function createLockFile(path: string): void {
 
 /**
  * SQLite, which holds the lock, takes a shorter path than the file system does on Linux, and past
- * it only says that it can't open the file. So say why. SQLite follows symbolic links itself, one
- * at a time in the same small buffer, so both the path as written and the path they lead to count.
+ * it only says that it can't open the file. So say why, but only when the length is the reason.
+ *
+ * SQLite follows symbolic links itself, one name at a time: the path resolved so far plus the next
+ * name must fit its buffer, and so must the result. The path as written is never measured, so one
+ * that is longer can work, and a short one can fail on the way through a long directory.
  */
 function pathTooLong(path: string, err: unknown): string {
   if (process.platform !== "linux" || (err as { code?: string }).code !== "SQLITE_CANTOPEN") return "";
-  let real: string;
   try {
-    real = realpathSync(path); // createLockFile made the file, so a failure here is the real reason.
+    const real = realpathSync(path); // createLockFile made the file, so a failure here is the real reason.
+    const extra = Buffer.byteLength(LOCK_NAME) + 1;
+    if (Buffer.byteLength(real) > LINUX_LOCK_PATH_BYTES) {
+      return `. The data directory's resolved path is ${Buffer.byteLength(real) - extra} bytes long (${dirname(real)}), `
+        + `and the lock on it works up to ${LINUX_LOCK_PATH_BYTES - extra} bytes: use a shorter path`;
+    }
+    let soFar = "";
+    for (const name of resolve(path).split("/").filter(Boolean)) {
+      const next = `${soFar}/${name}`;
+      if (Buffer.byteLength(next) > LINUX_PATH_STEP_BYTES) {
+        return `. While its symbolic links are followed, the path reaches ${Buffer.byteLength(next)} bytes (${next}), `
+          + `and the lock can follow it up to ${LINUX_PATH_STEP_BYTES}: use a shorter path`;
+      }
+      soFar = realpathSync(next);
+      if (soFar === "/") soFar = "";
+    }
   } catch {
-    return "";
-  }
-  const extra = Buffer.byteLength(LOCK_NAME) + 1;
-  const limit = `the lock on it works up to ${LINUX_LOCK_PATH_BYTES - extra} bytes: use a shorter path`;
-  const resolved = Buffer.byteLength(real);
-  if (resolved > LINUX_LOCK_PATH_BYTES) {
-    return `. The data directory's resolved path is ${resolved - extra} bytes long (${dirname(real)}), and ${limit}`;
-  }
-  const written = Buffer.byteLength(resolve(path));
-  if (written > LINUX_LOCK_PATH_BYTES) {
-    return `. The data directory's path as written is ${written - extra} bytes long (${dirname(resolve(path))}), `
-      + `too long for the lock to follow its symbolic links, and ${limit}`;
+    // The file system can't follow the path either, so its length isn't the reason.
   }
   return "";
 }

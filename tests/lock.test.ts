@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { lockDirectory, tryFromAnotherProcess } from "../src/lock.ts";
 import { tempDir } from "./helpers.ts";
@@ -157,8 +157,11 @@ test("a file system that grants the lock twice gets a warning at startup, and th
     )]);
     warn.mockClear();
     lockDirectory(dir)(); // The real file system here does enforce it.
-    lockDirectory(dir, () => "unknown")(); // No answer isn't evidence.
     expect(warn).not.toHaveBeenCalled();
+    lockDirectory(dir, () => "unknown")(); // No answer isn't evidence, but the check must not be off silently.
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([expect.stringContaining(
+      `Could not check that the lock on directory.lock keeps a second server out of ${dir}`,
+    )]);
   } finally {
     warn.mockRestore();
   }
@@ -182,24 +185,32 @@ test("the try from another process ignores a bunfig.toml and its preload beside 
   }
 });
 
-test("the try from another process leaves out a preload named in BUN_OPTIONS", () => {
+test("the try from another process leaves out a preload named in the environment", () => {
   const home = tempDir();
-  // Keeps printing, and would keep the process alive.
-  writeFileSync(join(home, "pre.ts"), 'setInterval(() => console.log("tick"), 50);\n');
+  // Keeps printing, would keep the process alive, and prints once more as it ends.
+  writeFileSync(join(home, "pre.ts"),
+    'setInterval(() => console.log("tick"), 50);\nprocess.on("exit", () => console.log("flushed"));\n');
   const dir = tempDir();
   const unlock = lockDirectory(dir);
-  const before = process.env.BUN_OPTIONS;
+  const before = { BUN_OPTIONS: process.env.BUN_OPTIONS, BUN_INSPECT_PRELOAD: process.env.BUN_INSPECT_PRELOAD };
   try {
-    // A relative one can't even be found from where the other process starts.
-    for (const preload of [join(home, "pre.ts"), "./no-such-preload.ts"]) {
-      process.env.BUN_OPTIONS = `--preload ${preload}`;
+    const cases: [keyof typeof before, string][] = [
+      ["BUN_OPTIONS", `--preload ${join(home, "pre.ts")}`],
+      ["BUN_OPTIONS", "--preload ./no-such-preload.ts"], // Can't even be found from where the other process starts.
+      ["BUN_INSPECT_PRELOAD", join(home, "pre.ts")],
+    ];
+    for (const [name, value] of cases) {
+      process.env[name] = value;
       const started = performance.now();
-      expect([preload, tryFromAnotherProcess(join(dir, "directory.lock"))]).toEqual([preload, "refused"]);
+      expect([name, value, tryFromAnotherProcess(join(dir, "directory.lock"))]).toEqual([name, value, "refused"]);
       expect(performance.now() - started).toBeLessThan(5000); // Not the 10 s timeout.
+      delete process.env[name];
     }
   } finally {
-    if (before === undefined) delete process.env.BUN_OPTIONS;
-    else process.env.BUN_OPTIONS = before;
+    for (const [name, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     unlock();
   }
 });
@@ -220,23 +231,41 @@ function dirWithPathOf(bytes: number): string {
 test.skipIf(process.platform !== "linux")("on Linux, a data directory path too long for the lock is named as the reason", () => {
   lockDirectory(dirWithPathOf(489))();
   const dir = dirWithPathOf(490);
-  const explained = (target: string) =>
-    `The data directory's resolved path is 490 bytes long (${target}), and the lock on it works up to 489 bytes: use a shorter path`;
-  expect(() => lockDirectory(dir)).toThrow(explained(dir));
+  const tooLong = `The data directory's resolved path is 490 bytes long (${dir}), and the lock on it works up to 489 bytes: use a shorter path`;
+  expect(() => lockDirectory(dir)).toThrow(tooLong);
 
-  // The limit applies to the path with its symbolic links followed, in both directions.
+  // The limit applies to the path with its symbolic links followed, not as written, in both directions.
   const links = tempDir();
   symlinkSync(dir, join(links, "short-name"));
-  expect(() => lockDirectory(join(links, "short-name"))).toThrow(explained(dir));
+  expect(() => lockDirectory(join(links, "short-name"))).toThrow(tooLong);
   const long = dirWithPathOf(480);
   symlinkSync(tempDir(), join(long, "to-short"));
-  lockDirectory(join(long, "to-short", "x".repeat(40)))(); // 529 bytes as written.
+  const longAsWritten = join(long, "to-short", "x".repeat(40)); // 529 bytes.
+  lockDirectory(longAsWritten)();
 
-  // But a link that itself lies past the limit can't be followed, however short the path it leads to.
-  const deep = dirWithPathOf(510);
-  symlinkSync(tempDir(), join(deep, "l"));
-  expect(() => lockDirectory(join(deep, "l", "data"))).toThrow(
-    `The data directory's path as written is 517 bytes long (${join(deep, "l", "data")}), too long for the lock to `
-      + "follow its symbolic links, and the lock on it works up to 489 bytes: use a shorter path",
-  );
+  // A link is followed only if it lies within the first 511 bytes of the path resolved so far.
+  const reached = (to: string) =>
+    `While its symbolic links are followed, the path reaches ${to.length} bytes (${to}), and the lock can follow it up to 511: use a shorter path`;
+  const at511 = dirWithPathOf(509);
+  symlinkSync(tempDir(), join(at511, "l"));
+  lockDirectory(join(at511, "l", "data"))();
+  const at512 = dirWithPathOf(510);
+  symlinkSync(tempDir(), join(at512, "l"));
+  expect(() => lockDirectory(join(at512, "l", "data"))).toThrow(reached(join(at512, "l")));
+  // Also when the path is short both as written and when resolved, but passes through a long directory.
+  const short = tempDir();
+  symlinkSync(at512, join(short, "a"));
+  expect(() => lockDirectory(join(short, "a", "l", "data"))).toThrow(reached(join(at512, "l")));
+
+  // A failure with another cause isn't blamed on the length. (Root can open the file regardless.)
+  if (process.getuid!() !== 0) {
+    chmodSync(join(longAsWritten, "directory.lock"), 0o000);
+    let message = "";
+    try {
+      lockDirectory(longAsWritten);
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toEndWith("could not be locked: unable to open database file");
+  }
 });
