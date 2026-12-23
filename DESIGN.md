@@ -16,13 +16,13 @@ GET /stats, /top <- memory + files       hour files -> day files -> month files
 
 **Top-N.** The same exact operation at both scopes: rank a folder's direct children by sum. A subfolder counts everything beneath it. The namespace is the root folder, so its candidates are the top-level folders. Sum each child across sources, then keep the best N. Ranking before summing would be wrong: a child can lead overall without leading in any one source.
 
-**Durability and retries.** Each batch reaches the OS via the WAL before it is acknowledged, so a process crash loses nothing. Fsync runs every second, so power loss costs about a second. A 64-bit hash of the raw payload is remembered across restarts for at least an hour, and a repeat in that time is not counted. If checkpoints fall behind, ingest returns 503.
+**Durability and retries.** Each batch reaches the OS via the WAL before it is acknowledged, so a process crash loses nothing. Fsync runs every second, so power loss costs about a second. A 64-bit hash of the raw payload is remembered across restarts for at least an hour, and a repeat in that time is not counted. Hash memory is capped: a hash set that reaches `MAX_DEDUPE_HASHES` rotates early, so under very heavy load the retry window shrinks instead. Room for the hash is made before the batch is logged, so a batch answered with an error is never counted. If checkpoints fall behind or keep failing, ingest returns 503.
 
-**Data directory.** `manifest.json` lists the live files, and replacing it atomically commits a checkpoint or merge. At startup, files with the service's own names that it doesn't list are crash leftovers and are deleted; other files are left alone. If the manifest is missing but segments exist, the server refuses to start.
+**Data directory.** `manifest.json` lists the live files, and replacing it atomically commits a checkpoint or merge. At startup, files with the service's own names that it doesn't list are crash leftovers and are deleted; other files are left alone. The server refuses to start if the manifest is missing but segments exist, or if a file it lists is missing or not the size it records. One server per directory is enforced by a file lock that the operating system drops when the process ends.
 
 | Complexity | Time | Memory |
 |---|---|---|
-| Ingest, S samples with M distinct names, depth D | O(S + M x D) | O(active nodes since last checkpoint) |
+| Ingest, S samples with M distinct names per hour, depth D | O(S + M x D) | O(active nodes since last checkpoint) |
 | Stats, F files | O(F x log blocks) | One block at a time |
 | Top-N, C children | O(F x C), plus ranking (O(C) typical) | O(C + N) |
 

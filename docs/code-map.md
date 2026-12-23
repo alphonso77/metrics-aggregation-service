@@ -20,7 +20,7 @@ All under `src/`.
 
 | File | Owns |
 |---|---|
-| `server.ts`, `http.ts`, `lock.ts` | Settings and background timers; routes and request parsing; one server per directory |
+| `server.ts`, `settings.ts`, `http.ts`, `lock.ts` | Startup and background timers; settings and their validation; routes and request parsing; one server per directory |
 | `store.ts` | Coordinates ingest, queries, checkpoints and merges |
 | `batch.ts`, `names.ts` | Request formats and validation |
 | `memtable.ts`, `segment.ts`, `wal.ts`, `dedupe.ts` | In-memory tree, sorted files, log, retry check. Tuned for speed, so benchmark any change |
@@ -31,6 +31,6 @@ All under `src/`.
 
 ## Extending it
 
-- **A coarser window level, such as a year,** is an entry in `LEVELS` and `BOUNDS` in `window.ts`. Queries, rollups, the API and `/status` follow, and existing data rolls up into it. Raise `VERSION` in `manifest.ts` with it, so an older server refuses the directory.
+- **A coarser window level, such as a year,** is an entry in `LEVELS` and `BOUNDS` in `window.ts`. Queries, rollups, the API and `/status` follow, and existing data rolls up into it. Raise `VERSION` in `manifest.ts` with it, so an older server refuses the directory from the new server's first checkpoint or merge on.
 - **A route** is an entry in `ROUTES` in `http.ts`.
 - **A new stored statistic** touches `aggregate.ts`, `memtable.ts` and the row format in `segment.ts`. These are deliberately not generic, because they are the hot path.
