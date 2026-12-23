@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 const LOCK_NAME = "directory.lock";
 /** Servers before this lock wrote their pid to a file of this name. */
@@ -28,14 +28,17 @@ const RIVAL = `
 /**
  * Asks the kernel the only way that counts. A file lock never refuses the process that holds it,
  * so the attempt has to come from another process. It takes about as long as starting Bun does.
+ *
+ * It starts in the root directory, so that a bunfig.toml beside the server (and any preload it
+ * names) isn't loaded a second time; and only its last line counts, whatever else prints.
  */
 export function tryFromAnotherProcess(path: string): Rival {
   try {
     const { stdout } = Bun.spawnSync([process.execPath, "-e", RIVAL], {
-      env: { ...process.env, BUN_BE_BUN: "1", LOCK_PATH: path }, // BUN_BE_BUN: for a compiled server.
-      stdout: "pipe", stderr: "ignore", timeout: 10_000,
+      env: { ...process.env, BUN_BE_BUN: "1", LOCK_PATH: resolve(path) }, // BUN_BE_BUN: for a compiled server.
+      cwd: "/", stdout: "pipe", stderr: "ignore", timeout: 10_000,
     });
-    const said = stdout.toString().trim();
+    const said = stdout.toString().trim().split("\n").at(-1);
     return said === "refused" || said === "locked" ? said : "unknown";
   } catch {
     return "unknown";
@@ -90,7 +93,7 @@ function acquire(dir: string): Database {
     if ((err as { code?: string }).code === "SQLITE_BUSY") {
       throw new Error(`${dir} is in use by a running server, which holds the lock on ${path}`);
     }
-    throw new Error(`${dir} could not be locked: ${(err as Error).message}${pathTooLong(dir, path, err)}`, { cause: err });
+    throw new Error(`${dir} could not be locked: ${(err as Error).message}${pathTooLong(path, err)}`, { cause: err });
   }
 }
 
@@ -112,20 +115,22 @@ function createLockFile(path: string): void {
 
 /**
  * SQLite, which holds the lock, takes a shorter path than the file system does on Linux, and past
- * it only says that it can't open the file. So say why, in terms of the path the operator chose.
+ * it only says that it can't open the file. So say why. SQLite measures the path with its symbolic
+ * links followed, which can be longer or shorter than the one the operator wrote, so name that one.
  */
-function pathTooLong(dir: string, path: string, err: unknown): string {
-  const bytes = Buffer.byteLength(resolve(path));
+function pathTooLong(path: string, err: unknown): string {
   if (process.platform !== "linux" || (err as { code?: string }).code !== "SQLITE_CANTOPEN") return "";
-  if (bytes <= LINUX_LOCK_PATH_BYTES) return "";
+  let real: string;
   try {
-    closeSync(openSync(path, "a")); // No lock is held yet, so this descriptor can't drop one.
+    real = realpathSync(path); // createLockFile made the file, so a failure here is the real reason.
   } catch {
-    return ""; // The file system can't open it either, so the path's length isn't the reason.
+    return "";
   }
+  const bytes = Buffer.byteLength(real);
+  if (bytes <= LINUX_LOCK_PATH_BYTES) return "";
   const extra = Buffer.byteLength(LOCK_NAME) + 1;
-  return `. The data directory's path is ${bytes - extra} bytes long (${resolve(dir)}), and the lock on it `
-    + `works up to ${LINUX_LOCK_PATH_BYTES - extra} bytes: use a shorter path`;
+  return `. The data directory's resolved path is ${bytes - extra} bytes long (${dirname(real)}), and the lock `
+    + `on it works up to ${LINUX_LOCK_PATH_BYTES - extra} bytes: use a shorter path`;
 }
 
 /** An older server may still be running, so its claim stands for as long as its process does. */

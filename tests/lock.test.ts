@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { lockDirectory, tryFromAnotherProcess } from "../src/lock.ts";
 import { tempDir } from "./helpers.ts";
@@ -43,7 +43,7 @@ test("exactly one of several servers started at the same instant gets the direct
     for (const o of outcomes) if (o !== "locked") expect(o).toContain(`refused: ${dir} is in use`);
     await Promise.all(children.splice(0).map(kill));
   }
-});
+}, 20_000); // About 25 processes are started; on a busy machine that has taken over 5 s.
 
 test("a rival that is part-way through its own attempt does not make the winner fail", async () => {
   // Every server reads the lock file before it locks it. If locking needed the readers gone, two
@@ -164,9 +164,27 @@ test("a file system that grants the lock twice gets a warning at startup, and th
   }
 });
 
-/** A directory whose path is exactly `bytes` long. */
+test("the try from another process ignores a bunfig.toml and its preload beside the server", () => {
+  const home = tempDir();
+  writeFileSync(join(home, "bunfig.toml"), 'preload = ["./pre.ts"]\n');
+  // Prints, and would keep the process alive, as a metrics flusher does.
+  writeFileSync(join(home, "pre.ts"), 'console.log("preloaded"); setInterval(() => {}, 1000);\n');
+  const from = process.cwd();
+  process.chdir(home);
+  try {
+    let said = "";
+    const started = performance.now();
+    lockDirectory("data", (path) => (said = tryFromAnotherProcess(path)))(); // A relative path, as the default is.
+    expect(said).toBe("refused");
+    expect(performance.now() - started).toBeLessThan(5000); // Not the 10 s timeout.
+  } finally {
+    process.chdir(from);
+  }
+});
+
+/** A directory whose path is exactly `bytes` long, with no symbolic link in it. */
 function dirWithPathOf(bytes: number): string {
-  let dir = tempDir();
+  let dir = realpathSync(tempDir());
   while (dir.length < bytes) {
     const left = bytes - dir.length - 1;
     dir += "/" + "x".repeat(left <= 200 ? left : left === 201 ? 199 : 200); // Never leaves a bare "/" for last.
@@ -180,7 +198,15 @@ function dirWithPathOf(bytes: number): string {
 test.skipIf(process.platform !== "linux")("on Linux, a data directory path too long for the lock is named as the reason", () => {
   lockDirectory(dirWithPathOf(489))();
   const dir = dirWithPathOf(490);
-  expect(() => lockDirectory(dir)).toThrow(
-    `The data directory's path is 490 bytes long (${dir}), and the lock on it works up to 489 bytes: use a shorter path`,
-  );
+  const explained = (target: string) =>
+    `The data directory's resolved path is 490 bytes long (${target}), and the lock on it works up to 489 bytes: use a shorter path`;
+  expect(() => lockDirectory(dir)).toThrow(explained(dir));
+
+  // The limit applies to the path with its symbolic links followed, in both directions.
+  const links = tempDir();
+  symlinkSync(dir, join(links, "short-name"));
+  expect(() => lockDirectory(join(links, "short-name"))).toThrow(explained(dir));
+  const long = dirWithPathOf(480);
+  symlinkSync(tempDir(), join(long, "to-short"));
+  lockDirectory(join(long, "to-short", "x".repeat(40)))(); // 529 bytes as written.
 });
