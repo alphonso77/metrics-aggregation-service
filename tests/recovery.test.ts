@@ -1,9 +1,9 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, renameSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { METRIC } from "../src/aggregate.ts";
 import { VERSION, type Manifest } from "../src/manifest.ts";
-import { windowStart } from "../src/window.ts";
+import { HOUR_MS, windowStart } from "../src/window.ts";
 import { ingest, openStore, tempDir } from "./helpers.ts";
 
 const T = Date.parse("2026-03-10T14:20:00Z");
@@ -12,6 +12,44 @@ const DAY = windowStart("day", T);
 const readManifest = (dir: string): Manifest => JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
 const filesIn = (dir: string, pattern: RegExp) => readdirSync(dir).filter((f) => pattern.test(f)).sort();
 const count = (store: ReturnType<typeof openStore>, name = "a/b") => store.aggregate(name, METRIC, "day", DAY).count;
+
+describe("a file the manifest lists", () => {
+  /** Two checkpointed hours, so one damaged file leaves the other intact. */
+  async function checkpointed() {
+    const dir = tempDir();
+    const store = openStore({ dir });
+    ingest(store, [{ name: "a/b", value: 5, timestamp: T }, { name: "a/b", value: 6, timestamp: T + HOUR_MS }]);
+    await store.checkpoint();
+    await store.close();
+    return { dir, segment: join(dir, readManifest(dir).segments[0].file), dedupe: join(dir, readManifest(dir).dedupeFile!) };
+  }
+
+  test("stops startup if a segment is missing, and the store opens once it is restored", async () => {
+    const { dir, segment } = await checkpointed();
+    renameSync(segment, `${segment}.moved`);
+    expect(() => openStore({ dir })).toThrow(`${segment} is missing`);
+    expect(() => openStore({ dir })).toThrow(`${segment} is missing`); // Still refused; the first attempt changed nothing.
+    renameSync(`${segment}.moved`, segment);
+    expect(openStore({ dir }).aggregate("a/b", METRIC, "day", DAY)).toEqual({ min: 5, max: 6, sum: 11, count: 2 });
+  });
+
+  test("stops startup if a segment is cut short", async () => {
+    const { dir, segment } = await checkpointed();
+    const whole = readFileSync(segment);
+    truncateSync(segment, whole.length - 1);
+    expect(() => openStore({ dir })).toThrow(`${segment} is ${whole.length - 1} bytes instead of ${whole.length}`);
+    writeFileSync(segment, whole);
+    expect(openStore({ dir }).aggregate("a/b", METRIC, "day", DAY)).toEqual({ min: 5, max: 6, sum: 11, count: 2 });
+  });
+
+  test("stops startup if the retry-check snapshot is missing", async () => {
+    const { dir, dedupe } = await checkpointed();
+    renameSync(dedupe, `${dedupe}.moved`);
+    expect(() => openStore({ dir })).toThrow(`${dedupe} is missing`);
+    renameSync(`${dedupe}.moved`, dedupe);
+    expect(count(openStore({ dir }))).toBe(2);
+  });
+});
 
 describe("the manifest's version", () => {
   for (const version of [0, undefined]) {
