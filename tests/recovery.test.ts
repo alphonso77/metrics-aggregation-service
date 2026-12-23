@@ -8,6 +8,7 @@ import * as files from "../src/files.ts";
 import { runJob, type JobRunner } from "../src/jobs.ts";
 import { VERSION, type Manifest } from "../src/manifest.ts";
 import { OverloadedError, type Store } from "../src/store.ts";
+import { createWorkerRunner } from "../src/worker-pool.ts";
 import { DAY_MS, HOUR_MS, LEVELS, windowStart } from "../src/window.ts";
 import { ingest, openStore, tempDir, toJson } from "./helpers.ts";
 
@@ -125,6 +126,23 @@ describe("a WAL damaged after its samples were acknowledged", () => {
     expect(count(store)).toBe(80);
     expect(count(openStore({ dir }))).toBe(80);
   });
+});
+
+test("the worker threads report what the store checks: a checkpoint and a merge both commit", async () => {
+  const dir = tempDir();
+  let clock = T;
+  const store = openStore({ dir, now: () => clock, runJob: createWorkerRunner() });
+  const error = spyOn(console, "error");
+  for (const value of [5, 6]) {
+    ingest(store, [{ name: "a/b", value, timestamp: T }]);
+    await store.checkpoint();
+  }
+  clock += 2 * DAY_MS; // The hour is closed, so its two files are merged.
+  await store.maintain();
+  expect(store.stats.checkpoints).toBe(2);
+  expect(store.stats.merges).toBeGreaterThan(0);
+  expect(error).not.toHaveBeenCalled(); // In particular, no WAL was taken for damaged.
+  expect(count(openStore({ dir, now: () => clock }))).toBe(2);
 });
 
 describe("log replayed at startup", () => {
