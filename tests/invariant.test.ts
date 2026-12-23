@@ -9,17 +9,18 @@ import { DAY_MS, windowStart, type Level } from "../src/window.ts";
 import { tempDir, toJson, type Sample } from "./helpers.ts";
 
 /**
- * One rule, checked while failures are injected at every step that can fail:
+ * One rule, checked while failures are injected into ingest, checkpoints and merges:
  * a batch is counted if and only if the server accepted it. So no rejected batch is ever counted,
  * no accepted batch is ever lost, and none is counted twice.
  *
  * Seeds are fixed, so a failure names the seed and step and reproduces exactly.
+ * Not injected: failures while a server starts, in the periodic WAL sync, and in file deletion.
  */
 
 /** How often each fault is injected, when it is switched on for a call. */
 const FAULT_RATE = 0.25;
 
-/** What was injected, summed over all seeds. Checked at the end, so the test can't quietly stop testing. */
+/** What was injected, summed over all seeds. Checked after the last one, so the test can't quietly stop testing. */
 const injected = {
   invalidBatch: 0, appendFailed: 0, appendTorn: 0, noRoomForHash: 0,
   jobFailed: 0, jobResultLost: 0, directorySyncFailed: 0, fileNotWritten: 0, fileWrittenButSyncFailed: 0,
@@ -197,7 +198,9 @@ async function run(seed: number): Promise<void> {
       clock += 1 + Math.floor(rand() * 5000);
     } else if (action < 0.95) {
       injected.restarts++;
-      store = open(); // Restart without a clean shutdown.
+      const before = store;
+      store = open(); // Restart without a clean shutdown: the old server is still open when the new one recovers.
+      await before.close(); // Only now, and only to give its file descriptors back.
     }
     await check();
   }
@@ -205,16 +208,21 @@ async function run(seed: number): Promise<void> {
   // With the faults gone, everything settles and a restart agrees.
   await store.checkpoint();
   await store.maintain();
+  const before = store;
   store = open();
+  await before.close();
   for (let i = 0; i < 40; i++) await check();
   for (const body of accepted) expect(send(body)?.duplicate).toBe(true);
   await store.close();
 }
 
-for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
-  test(`a batch is counted if and only if it was accepted, whatever fails (seed ${seed})`, () => run(seed));
+const SEEDS = [1, 2, 3, 4, 5, 6, 7, 8];
+let seedsRun = 0;
+for (const seed of SEEDS) {
+  test(`a batch is counted if and only if it was accepted, whatever fails (seed ${seed})`, async () => {
+    await run(seed);
+    // Whichever seed runs last also checks that, between them, every kind of failure was injected.
+    if (++seedsRun < SEEDS.length) return;
+    for (const [kind, times] of Object.entries(injected)) expect([kind, times > 0]).toEqual([kind, true]);
+  });
 }
-
-test("every kind of failure was injected", () => {
-  for (const [kind, times] of Object.entries(injected)) expect([kind, times > 0]).toEqual([kind, true]);
-});

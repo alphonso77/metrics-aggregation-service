@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { tempDir } from "./helpers.ts";
 
@@ -18,7 +19,7 @@ interface Mutant {
   /** Must occur exactly once in the file. */
   find: string;
   replace: string;
-  /** The test files that must fail, and optionally the only tests in them worth running. */
+  /** The test files that must each fail, and optionally the only tests in them worth running. */
   tests: string[];
   only?: string;
 }
@@ -169,58 +170,92 @@ const MUTANTS: Mutant[] = [
 
 const ROOT = join(import.meta.dir, "..");
 
-/** Runs the chosen tests in a copy of the project, with `mutant` applied if given. */
-async function runTests({ tests, only }: Pick<Mutant, "tests" | "only">, mutant?: Mutant) {
-  const copy = tempDir();
-  for (const part of ["src", "tests", "package.json", "tsconfig.json"]) {
-    cpSync(join(ROOT, part), join(copy, part), { recursive: true });
-  }
-  let found = 1;
-  if (mutant) {
-    const path = join(copy, mutant.file);
-    const source = readFileSync(path, "utf8");
-    found = source.split(mutant.find).length - 1;
-    writeFileSync(path, source.replace(mutant.find, mutant.replace));
-  }
-  const proc = Bun.spawn(["bun", "test", ...tests, ...(only ? ["-t", only] : [])], {
-    cwd: copy, stdout: "pipe", stderr: "pipe",
-  });
-  const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-  const output = out + err;
-  return {
-    found,
-    passed: code === 0,
-    ran: Number(/^\s*(\d+) pass$/m.exec(output)?.[1] ?? 0) + Number(/^\s*(\d+) fail$/m.exec(output)?.[1] ?? 0),
-    failed: /^\(fail\) /m.test(output),
-    output,
-  };
+interface Run {
+  /** How often the mutant's text was found in its file: 1, or the mutant wasn't applied. */
+  found: number;
+  /** "failed" only for a failed expectation: a test that merely ran out of time proves nothing. */
+  outcome: "passed" | "failed" | "timed out" | "ran nothing";
+  output: string;
 }
 
-type Run = Awaited<ReturnType<typeof runTests>>;
-const selection = ({ tests, only }: Mutant) => `${tests.join(" ")}${only ? ` -t "${only}"` : ""}`;
+/** Runs one test file in a copy of the project, with `mutant` applied if given. */
+async function runTests(file: string, only: string | undefined, mutant?: Mutant): Promise<Run> {
+  const copy = tempDir();
+  try {
+    for (const part of ["src", "tests", "package.json", "tsconfig.json"]) {
+      cpSync(join(ROOT, part), join(copy, part), { recursive: true });
+    }
+    let found = 1;
+    if (mutant) {
+      const path = join(copy, mutant.file);
+      const source = readFileSync(path, "utf8");
+      found = source.split(mutant.find).length - 1;
+      writeFileSync(path, source.replace(mutant.find, () => mutant.replace));
+    }
+    const tmp = join(copy, "tmp"); // The run's own temporary files go with the copy.
+    mkdirSync(tmp);
+    // A long timeout per test, so that a slow machine can't make a test "fail" by itself.
+    const proc = Bun.spawn(["bun", "test", file, "--timeout", "60000", ...(only ? ["-t", only] : [])], {
+      cwd: copy, stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, TMPDIR: tmp, NO_COLOR: "1", FORCE_COLOR: "0" }, // Plain output, to read below.
+      timeout: 240_000, killSignal: "SIGKILL",
+    });
+    const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    const output = out + err;
+    const count = (what: string) => Number(new RegExp(`^\\s*(\\d+) ${what}$`, "m").exec(output)?.[1] ?? 0);
+    const outcome = /timed out after \d+ms/.test(output) || proc.signalCode ? "timed out"
+      : /^\(fail\) /m.test(output) ? "failed" // A test, not the run: a mutant that broke loading would prove nothing.
+      : code === 0 && count("pass") > 0 ? "passed" : "ran nothing";
+    return { found, outcome, output };
+  } finally {
+    rmSync(copy, { recursive: true, force: true });
+  }
+}
+
+/** Each run is a process of its own, so only a few go at once: the machine may be busy with other tests too. */
+const AT_ONCE = Math.max(2, Math.min(6, availableParallelism() >> 1));
+let running = 0;
+const waiting: (() => void)[] = [];
+async function inTurn<T>(work: () => Promise<T>): Promise<T> {
+  if (running >= AT_ONCE) await new Promise<void>((go) => waiting.push(go));
+  else running++;
+  try {
+    return await work();
+  } finally {
+    const next = waiting.shift();
+    if (next) next(); // Hands its turn on.
+    else running--;
+  }
+}
+
+const selection = (file: string, only?: string) => `${file}${only ? ` -t "${only}"` : ""}`;
 
 describe("the tests notice when", () => {
-  const mutated = new Map<Mutant, Promise<Run>>();
+  const mutated = new Map<Mutant, Promise<Run>[]>();
   const unchanged = new Map<string, Promise<Run>>();
-  // All at once: each runs in its own process and its own copy, so the wait is the slowest one.
+  // Queued when the first of these tests is about to run, so a filtered-out file costs nothing.
   beforeAll(() => {
     for (const mutant of MUTANTS) {
-      mutated.set(mutant, runTests(mutant, mutant));
-      if (!unchanged.has(selection(mutant))) unchanged.set(selection(mutant), runTests(mutant));
+      mutated.set(mutant, mutant.tests.map((file) => inTurn(() => runTests(file, mutant.only, mutant))));
+      for (const file of mutant.tests) {
+        const key = selection(file, mutant.only);
+        if (!unchanged.has(key)) unchanged.set(key, inTurn(() => runTests(file, mutant.only)));
+      }
     }
   });
 
   for (const mutant of MUTANTS) {
     test(mutant.name, async () => {
-      // Without this, a selection that matches no test, or fails for its own reasons, would look like a catch.
-      const control = await unchanged.get(selection(mutant))!;
-      expect([`${selection(mutant)}, unchanged`, control.passed && control.ran > 0, control.passed ? "" : control.output])
-        .toEqual([`${selection(mutant)}, unchanged`, true, ""]);
-      const run = await mutated.get(mutant)!;
-      expect(`found ${run.found} times in ${mutant.file}`).toBe(`found 1 times in ${mutant.file}`);
-      // A test must fail, not merely the run: a mutant that broke loading would prove nothing.
-      expect([selection(mutant), run.failed ? "a test failed" : "no test failed"])
-        .toEqual([selection(mutant), "a test failed"]);
-    }, 120_000);
+      const runs = await Promise.all(mutated.get(mutant)!);
+      for (const [i, file] of mutant.tests.entries()) {
+        const key = selection(file, mutant.only);
+        // Without this, a selection that matches no test, or fails for its own reasons, would look like a catch.
+        const control = await unchanged.get(key)!;
+        expect([`${key}, unchanged`, control.outcome, control.outcome === "passed" ? "" : control.output])
+          .toEqual([`${key}, unchanged`, "passed", ""]);
+        expect(`found ${runs[i].found} times in ${mutant.file}`).toBe(`found 1 times in ${mutant.file}`);
+        expect([key, runs[i].outcome]).toEqual([key, "failed"]); // Every file named must notice, not just one.
+      }
+    }, 600_000);
   }
 });
