@@ -1,5 +1,6 @@
 /** Metric names are paths: one or more folders, then the metric. */
 const MAX_NAME_LENGTH = 1024;
+const MAX_ECHO_LENGTH = 64;
 const VALID_PATH = /^[^\/\x00-\x1f\x7f]+(?:\/[^\/\x00-\x1f\x7f]+)*$/;
 
 /** Bad input from the caller. The server turns this into HTTP 400. */
@@ -7,21 +8,29 @@ export class InputError extends Error {}
 
 export function validateMetricName(name: unknown): asserts name is string {
   if (typeof name !== "string") throw new InputError("metric name must be a string");
+  checkLength(name); // First, so no message below can echo a name of any length.
   if (!name.includes("/")) {
-    throw new InputError(`invalid metric name ${JSON.stringify(name)}: must contain at least one slash (folder/metric-name)`);
+    throw new InputError(`invalid metric name ${quote(name)}: must contain at least one slash (folder/metric-name)`);
   }
   validatePath(name);
 }
 
 /** Folder paths follow the same rules, but don't need a slash. */
 export function validatePath(path: string): void {
-  if (path.length > MAX_NAME_LENGTH) throw new InputError(`name is longer than ${MAX_NAME_LENGTH} characters`);
+  checkLength(path);
   // Lone surrogates would change when encoded as UTF-8, so two names could collide on disk.
   if (!VALID_PATH.test(path) || !path.isWellFormed()) {
-    throw new InputError(
-      `invalid name ${JSON.stringify(path)}: path segments must not be empty or contain control characters`,
-    );
+    throw new InputError(`invalid name ${quote(path)}: path segments must not be empty or contain control characters`);
   }
+}
+
+function checkLength(name: string): void {
+  if (name.length > MAX_NAME_LENGTH) throw new InputError(`name is longer than ${MAX_NAME_LENGTH} characters`);
+}
+
+/** For error messages. Shortened, because escaping can make a name six times its length. */
+function quote(name: string): string {
+  return name.length <= MAX_ECHO_LENGTH ? JSON.stringify(name) : `${JSON.stringify(name.slice(0, MAX_ECHO_LENGTH))}...`;
 }
 
 /** "a/b/c" -> ["a/b", "c"]; "a" -> ["", "a"]. "" is the root of the namespace. */
