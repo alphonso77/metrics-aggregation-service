@@ -72,9 +72,11 @@ const mocks = [
     real.writeFileAtomic(path, content);
     if (draw < FAULT_RATE) throw fail("fileWrittenButSyncFailed");
   }),
-  spyOn(console, "warn").mockImplementation(() => {}),
-  spyOn(console, "error").mockImplementation(() => {}),
+  spyOn(console, "warn").mockImplementation(() => {}), // Torn log tails and hot windows, as expected here.
 ];
+/** Not expected: the store reports here what it could not handle, such as a log damaged after it was written. */
+const errors = spyOn(console, "error").mockImplementation(() => {});
+mocks.push(errors);
 afterAll(() => {
   for (const mock of mocks) mock.mockRestore();
 });
@@ -83,6 +85,7 @@ const NAMES = ["a/x", "a/b", "a/b/x", "a/b/ÿ", "a/bc/x", "c/d/e/f", "c/d/e/g", 
 const FOLDERS = ["a", "a/b", "a/bc", "c", "c/d", "c/d/e", "é"];
 
 async function run(seed: number): Promise<void> {
+  errors.mockClear();
   const rand = random(seed);
   const faults = random(seed * 7919);
   const pick = <X>(xs: X[]) => xs[Math.floor(rand() * xs.length)];
@@ -172,6 +175,7 @@ async function run(seed: number): Promise<void> {
       }
       const body = toJson(batch);
       const reply = send(body);
+      if (invalid) expect([`${at} ${step}`, "an invalid batch", reply]).toEqual([`${at} ${step}`, "an invalid batch", undefined]);
       if (reply) {
         expect([`${at} ${step}`, reply]).toEqual([`${at} ${step}`, { accepted: batch.length, duplicate: false }]);
         counted.push(...batch);
@@ -214,6 +218,7 @@ async function run(seed: number): Promise<void> {
   for (let i = 0; i < 40; i++) await check();
   for (const body of accepted) expect(send(body)?.duplicate).toBe(true);
   await store.close();
+  expect([`seed ${seed}`, errors.mock.calls]).toEqual([`seed ${seed}`, []]);
 }
 
 const SEEDS = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -224,5 +229,5 @@ for (const seed of SEEDS) {
     // Whichever seed runs last also checks that, between them, every kind of failure was injected.
     if (++seedsRun < SEEDS.length) return;
     for (const [kind, times] of Object.entries(injected)) expect([kind, times > 0]).toEqual([kind, true]);
-  });
+  }, 60_000); // About 150 ms each here; the default 5 s is too little to promise on a slow machine.
 }

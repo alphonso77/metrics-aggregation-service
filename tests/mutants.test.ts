@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
@@ -72,6 +72,13 @@ const MUTANTS: Mutant[] = [
     file: "src/store.ts",
     find: "    this.wal?.append(body, format, hash, now);\n    this.deduper.add(hash);",
     replace: "    this.deduper.add(hash);\n    this.wal?.append(body, format, hash, now);",
+    tests: ["tests/invariant.test.ts"],
+  },
+  {
+    name: "ingest accepts a batch without validating it",
+    file: "src/store.ts",
+    find: "    validateBatch(batch);\n",
+    replace: "",
     tests: ["tests/invariant.test.ts"],
   },
   {
@@ -178,8 +185,13 @@ interface Run {
   output: string;
 }
 
+/** Set when these tests are over: runs still going are stopped, and none is started. */
+let over = false;
+const going = new Set<Bun.Subprocess>();
+
 /** Runs one test file in a copy of the project, with `mutant` applied if given. */
 async function runTests(file: string, only: string | undefined, mutant?: Mutant): Promise<Run> {
+  if (over) return { found: 1, outcome: "ran nothing", output: "" };
   const copy = tempDir();
   try {
     for (const part of ["src", "tests", "package.json", "tsconfig.json"]) {
@@ -200,6 +212,8 @@ async function runTests(file: string, only: string | undefined, mutant?: Mutant)
       env: { ...process.env, TMPDIR: tmp, NO_COLOR: "1", FORCE_COLOR: "0" }, // Plain output, to read below.
       timeout: 240_000, killSignal: "SIGKILL",
     });
+    going.add(proc);
+    proc.exited.then(() => going.delete(proc));
     const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
     const output = out + err;
     const count = (what: string) => Number(new RegExp(`^\\s*(\\d+) ${what}$`, "m").exec(output)?.[1] ?? 0);
@@ -243,6 +257,13 @@ describe("the tests notice when", () => {
       }
     }
   });
+  // When only some of these tests were asked for, or one timed out, the other runs are still queued
+  // or going. Stop them, and wait until each has removed its copy.
+  afterAll(async () => {
+    over = true;
+    for (const proc of going) proc.kill("SIGKILL");
+    await Promise.allSettled([...mutated.values()].flat().concat([...unchanged.values()]));
+  }, 60_000);
 
   for (const mutant of MUTANTS) {
     test(mutant.name, async () => {
