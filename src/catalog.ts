@@ -47,10 +47,12 @@ export class SegmentCatalog {
     const wals: number[] = [];
     for (const file of readdirSync(this.dir)) {
       const seq = walSeq(file);
-      if (seq !== undefined && seq >= this.manifest.walFloor) wals.push(seq);
+      const pending = seq !== undefined && seq >= this.manifest.walFloor;
+      if (pending) this.nextSeq = Math.max(this.nextSeq, seq + 1);
+      // An empty WAL is a start that took no writes. Kept, every such start would add one more to replay.
+      if (pending && statSync(join(this.dir, file)).size > 0) wals.push(seq);
       else if (seq !== undefined || (isManagedName(file) && !live.has(file))) this.deleteFiles([file]);
     }
-    for (const seq of wals) this.nextSeq = Math.max(this.nextSeq, seq + 1);
     return wals.sort((a, b) => a - b);
   }
 

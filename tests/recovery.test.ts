@@ -51,6 +51,37 @@ describe("a file the manifest lists", () => {
   });
 });
 
+describe("starts that take no writes", () => {
+  test("don't pile up empty WAL files", async () => {
+    const dir = tempDir();
+    for (let start = 0; start < 5; start++) await openStore({ dir }).close();
+    expect(filesIn(dir, /^wal-/)).toHaveLength(1);
+  });
+
+  test("keep the WAL of an earlier start that did", async () => {
+    const dir = tempDir();
+    ingest(openStore({ dir }), [{ name: "a/b", value: 5, timestamp: T }]);
+    for (let start = 0; start < 5; start++) expect(count(openStore({ dir }))).toBe(1);
+    expect(filesIn(dir, /^wal-/)).toHaveLength(2); // The one with the sample, and the one now open.
+    const store = openStore({ dir });
+    ingest(store, [{ name: "a/b", value: 6, timestamp: T }]);
+    await store.checkpoint();
+    expect(count(openStore({ dir }))).toBe(2);
+  });
+
+  test("leave a WAL holding only a torn record alone, and still warn about it", async () => {
+    const dir = tempDir();
+    await openStore({ dir }).close();
+    const [torn] = filesIn(dir, /^wal-/);
+    writeFileSync(join(dir, torn), new Uint8Array(40).fill(9));
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    await openStore({ dir }).close();
+    expect(warn).toHaveBeenCalledWith(`${torn}: ignored 40 bytes after the last intact record`);
+    warn.mockRestore();
+    expect(filesIn(dir, /^wal-/)).toContain(torn);
+  });
+});
+
 describe("the manifest's version", () => {
   for (const version of [0, undefined]) {
     test(`is raised to this server's by the first commit (found: ${version ?? "none"})`, async () => {
