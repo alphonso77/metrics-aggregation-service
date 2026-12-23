@@ -1,4 +1,4 @@
-import { FOLDER, METRIC, type Aggregate, type Kind, type Row } from "./aggregate.ts";
+import { FOLDER, mergeInto, METRIC, type Aggregate, type Kind, type Row } from "./aggregate.ts";
 import type { Batch } from "./batch.ts";
 import { splitPath } from "./names.ts";
 import { HOUR_MS, windowStart } from "./window.ts";
@@ -133,31 +133,52 @@ export class HourTables {
   }
 
   /**
-   * Combines samples per name first, then applies each combined aggregate to the tree.
-   * Folder updates therefore scale with distinct names per batch, not with samples.
+   * Combines samples per hour and name first, then adds each combined aggregate to the tree once.
+   * Folder updates therefore scale with distinct names per hour in a batch, not with samples,
+   * whatever order the samples are in.
    */
   apply(batch: Batch): void {
     const { names, nameIndex, timestamps, values } = batch;
+    // The current run of samples in one hour, by name index. A batch within one hour needs nothing else.
     const pending: (Aggregate | undefined)[] = new Array(names.length).fill(undefined);
     let touched: number[] = [];
     let hour = NaN;
+    // Runs that ended, by hour. Nothing is added to the tree until the batch ends, because an hour can come back.
+    let ended: Map<number, EndedRun> | undefined;
 
-    const flush = () => {
-      if (touched.length === 0) return;
-      let table = this.byHour.get(hour);
-      if (!table) this.byHour.set(hour, (table = new Memtable()));
+    const endRun = () => {
+      ended ??= new Map();
+      const earlier = ended.get(hour);
+      if (earlier === undefined) {
+        const aggregates = new Array<Aggregate>(touched.length);
+        for (let k = 0; k < touched.length; k++) {
+          aggregates[k] = pending[touched[k]]!;
+          pending[touched[k]] = undefined;
+        }
+        ended.set(hour, { indexes: touched, aggregates, positions: undefined });
+        touched = [];
+        return;
+      }
+      // The hour came back. Only now is a lookup by name worth building; sorted batches never pay for it.
+      const positions = (earlier.positions ??= new Map(earlier.indexes.map((i, k) => [i, k])));
       for (const i of touched) {
-        const a = pending[i]!;
-        table.add(names[i], a.min, a.max, a.sum, a.count);
+        const k = positions.get(i);
+        if (k === undefined) {
+          positions.set(i, earlier.indexes.length);
+          earlier.indexes.push(i);
+          earlier.aggregates.push(pending[i]!);
+        } else {
+          mergeInto(earlier.aggregates[k], pending[i]!);
+        }
         pending[i] = undefined;
       }
-      touched = [];
+      touched.length = 0;
     };
 
     for (let s = 0; s < values.length; s++) {
       const ts = timestamps[s];
       if (!(ts >= hour && ts < hour + HOUR_MS)) {
-        flush();
+        if (touched.length > 0) endRun();
         hour = windowStart("hour", ts);
       }
       const i = nameIndex[s];
@@ -173,7 +194,38 @@ export class HourTables {
         current.count++;
       }
     }
-    flush();
+    if (touched.length === 0) return;
+
+    if (ended === undefined) {
+      const table = this.tableFor(hour);
+      for (const i of touched) {
+        const a = pending[i]!;
+        table.add(names[i], a.min, a.max, a.sum, a.count);
+      }
+      return;
+    }
+    endRun();
+    // Hours in order of first appearance, then names likewise: the checkpoint worker replays the
+    // same batches and must add in the same order to get the same floating-point sums.
+    for (const [start, { indexes, aggregates }] of ended) {
+      const table = this.tableFor(start);
+      for (let k = 0; k < indexes.length; k++) {
+        const a = aggregates[k];
+        table.add(names[indexes[k]], a.min, a.max, a.sum, a.count);
+      }
+    }
+  }
+
+  private tableFor(hour: number): Memtable {
+    let table = this.byHour.get(hour);
+    if (!table) this.byHour.set(hour, (table = new Memtable()));
+    return table;
   }
 }
 
+/** One hour's combined samples from a batch. `positions` finds a name's aggregate, and exists only once needed. */
+interface EndedRun {
+  indexes: number[];
+  aggregates: Aggregate[];
+  positions: Map<number, number> | undefined;
+}

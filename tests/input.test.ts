@@ -1,10 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
-import { BINARY_CONTENT_TYPE, JSON_FORMAT } from "../src/batch.ts";
+import { emptyAggregate, FOLDER, mergeInto, METRIC, type Aggregate } from "../src/aggregate.ts";
+import { BINARY_CONTENT_TYPE, BINARY_FORMAT, JSON_FORMAT, type Batch } from "../src/batch.ts";
 import { Deduper } from "../src/dedupe.ts";
 import { createHandler } from "../src/http.ts";
+import { HourTables, Memtable } from "../src/memtable.ts";
 import { MAX_NAME_DEPTH } from "../src/names.ts";
 import { WalWriter } from "../src/wal.ts";
+import { HOUR_MS, windowStart } from "../src/window.ts";
 import { openStore, tempDir, toBinary, toJson } from "./helpers.ts";
 
 const T = "2026-03-10T14:20:00Z";
@@ -187,4 +190,123 @@ describe("repeated query parameters", () => {
       expect(res.body.error).toBe(`${name} was given more than once`);
     });
   }
+});
+
+describe("samples in any order", () => {
+  type Sample = { name: string; value: number; timestamp: number };
+  const HOUR = windowStart("hour", TS);
+
+  const toBatch = (samples: Sample[]): Batch => {
+    const names = [...new Set(samples.map((s) => s.name))];
+    return {
+      names,
+      nameIndex: Uint32Array.from(samples, (s) => names.indexOf(s.name)),
+      timestamps: Float64Array.from(samples, (s) => s.timestamp),
+      values: Float64Array.from(samples, (s) => s.value),
+    };
+  };
+  const applied = (samples: Sample[]) => {
+    const tables = new HourTables();
+    tables.apply(toBatch(samples));
+    return tables;
+  };
+  /** Every metric and folder of every hour, in a fixed order. */
+  const rows = (tables: HourTables) =>
+    [...tables.byHour].sort(([a], [b]) => a - b).map(([hour, table]) => ({ hour, rows: [...table.sortedRows()] }));
+  const byTime = (samples: Sample[]) => [...samples].sort((a, b) => a.timestamp - b.timestamp);
+
+  test("samples alternating between two hours update the tree once per hour", () => {
+    const alternating = Array.from({ length: 1000 }, (_, i) => ({ name: "a/b/c", value: i, timestamp: HOUR + (i % 2) * HOUR_MS + i }));
+    const add = spyOn(Memtable.prototype, "add");
+    try {
+      const tables = applied(alternating);
+      expect(add.mock.calls).toEqual([["a/b/c", 0, 998, 249_500, 500], ["a/b/c", 1, 999, 250_000, 500]]);
+      expect([...tables.byHour.keys()]).toEqual([HOUR, HOUR + HOUR_MS]);
+      add.mockClear();
+      expect(rows(applied(byTime(alternating)))).toEqual(rows(tables));
+      expect(add).toHaveBeenCalledTimes(2);
+    } finally {
+      add.mockRestore();
+    }
+  });
+
+  test("a name that first appears when its hour comes back is added once, after the earlier names", () => {
+    const add = spyOn(Memtable.prototype, "add");
+    try {
+      applied([
+        { name: "a/x", value: 1, timestamp: HOUR }, { name: "a/y", value: 2, timestamp: HOUR + HOUR_MS },
+        { name: "a/z", value: 4, timestamp: HOUR }, { name: "a/x", value: 8, timestamp: HOUR + 1 },
+        { name: "a/y", value: 16, timestamp: HOUR + HOUR_MS }, { name: "a/z", value: 32, timestamp: HOUR + 2 * HOUR_MS },
+      ]);
+      expect(add.mock.calls).toEqual([
+        ["a/x", 1, 8, 9, 2], ["a/z", 4, 4, 4, 1], // First hour, names in order of first appearance.
+        ["a/y", 2, 16, 18, 2],
+        ["a/z", 32, 32, 32, 1],
+      ]);
+    } finally {
+      add.mockRestore();
+    }
+  });
+
+  /** Small seeded generator, so a failure is reproducible. */
+  const random = (seed: number) => () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const NAMES = ["a/x", "a/b", "a/b/x", "a/b/y", "a/bc/x", "c/d/e/f", "c/d/e/g", "h/x"];
+  const randomSamples = (rand: () => number, value: () => number): Sample[] =>
+    Array.from({ length: 1 + Math.floor(rand() * 300) }, () => ({
+      name: NAMES[Math.floor(rand() * NAMES.length)],
+      value: value(),
+      timestamp: HOUR + Math.floor(rand() * 5) * HOUR_MS + Math.floor(rand() * HOUR_MS),
+    }));
+
+  for (const seed of [1, 2, 3, 4, 5]) {
+    test(`a shuffled batch and the same batch sorted give identical aggregates (seed ${seed})`, () => {
+      const rand = random(seed);
+      // Integers, so sums compare exactly whatever the order.
+      const shuffled = randomSamples(rand, () => Math.floor(rand() * 2000) - 1000);
+      const tables = applied(shuffled);
+      expect(rows(tables)).toEqual(rows(applied(byTime(shuffled))));
+
+      // And both are right: every metric and every folder above it, from the samples themselves.
+      const expected = new Map<string, Aggregate>();
+      for (const { name, value, timestamp } of shuffled) {
+        const hour = windowStart("hour", timestamp);
+        const paths = [`${hour} ${METRIC} ${name}`];
+        for (let end = name.lastIndexOf("/"); end >= 0; end = name.lastIndexOf("/", end - 1)) {
+          paths.push(`${hour} ${FOLDER} ${name.slice(0, end)}`);
+        }
+        for (const key of [...paths, `${hour} ${FOLDER} `]) {
+          if (!expected.has(key)) expected.set(key, emptyAggregate());
+          mergeInto(expected.get(key)!, { min: value, max: value, sum: value, count: 1 });
+        }
+      }
+      const actual = new Map<string, Aggregate>();
+      for (const [hour, table] of tables.byHour) {
+        actual.set(`${hour} ${FOLDER} `, table.get("", FOLDER)!);
+        for (const { parent, name, kind, ...aggregate } of table.sortedRows()) {
+          actual.set(`${hour} ${kind} ${parent === "" ? name : `${parent}/${name}`}`, aggregate);
+        }
+      }
+      expect(actual).toEqual(expected);
+    });
+  }
+
+  test("a shuffled batch of fractions reads the same from memory and after a checkpoint replays it", async () => {
+    const rand = random(7);
+    const samples = randomSamples(rand, () => rand() * 1000 - 500);
+    const store = openStore();
+    store.ingest(toBinary(samples), BINARY_FORMAT);
+    const read = () => [...new Set(samples.map((s) => windowStart("hour", s.timestamp)))].flatMap((hour) => [
+      ...NAMES.map((name) => store.aggregate(name, METRIC, "hour", hour)),
+      ...["a", "a/b", "c/d/e", "h"].map((folder) => store.aggregate(folder, FOLDER, "hour", hour)),
+    ]);
+    const fromMemory = read();
+    await store.checkpoint();
+    expect(store.status().memoryNodes).toBe(0);
+    expect(read()).toEqual(fromMemory); // Bit for bit: the worker added in the same order.
+  });
 });
