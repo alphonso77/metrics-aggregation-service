@@ -50,7 +50,7 @@ The benchmark starts its own server on a temporary directory and checks the fina
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT`, `HOST` | `3000`, `127.0.0.1` | Listen address |
-| `DATA_DIR` | `data` | Storage directory |
+| `DATA_DIR` | `data` | Storage directory, for one server at a time (see below) |
 | `WAL_SYNC_MS` | `1000` | Fsync interval: the most data a power loss can cost |
 | `MAX_WAL_BYTES`, `MAX_NODES` | 512 MB, 2,000,000 | Checkpoint when either is reached. Writes get a 503 at twice either while a checkpoint is unfinished or the last one failed |
 | `MAX_DEDUPE_HASHES` | 4,194,304 | Most batch hashes each of the two retry-check sets holds (about 128 MB in all at the default; at most 134,217,728). A full set rotates early, which shortens the retry window; `/status` counts these as `earlyRotations` |
@@ -58,3 +58,5 @@ The benchmark starts its own server on a temporary directory and checks the fina
 | `WAL` | on | `off` disables all persistence; for benchmarks only |
 
 An empty value means unset. Numbers must be whole and in range (`PORT` 0 to 65535, `WAL_SYNC_MS` 1 to 2147483647, the rest at least 1); anything else stops the server at startup with a message naming the variable.
+
+Run one server per data directory: two writing the same one would corrupt it. A second server on a directory that is in use refuses to start. One case is not caught: a server run directly on a Mac beside one in a Docker Desktop container, both on the same folder. Docker Desktop runs containers in a virtual machine with its own kernel, so neither server sees the other's lock and both start. The other limits of the lock are in [docs/clarifications.md](docs/clarifications.md#known-limits).
