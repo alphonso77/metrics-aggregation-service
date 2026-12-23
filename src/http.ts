@@ -95,7 +95,8 @@ function parseWindow(params: URLSearchParams, now: number): { level: Level; star
 
 function parseAt(at: string): number {
   const isEpoch = /^\d+$/.test(at);
-  const ts = isEpoch ? Number(at) : parseIsoTime(at);
+  // A "+" typed into a URL without encoding arrives as a space, and no time has a space before its offset.
+  const ts = isEpoch ? Number(at) : parseIsoTime(at.replace(/ (\d{2}:\d{2})$/, "+$1"));
   if (!(ts >= (isEpoch ? MIN_TIMESTAMP : 0) && ts < MAX_TIMESTAMP)) {
     throw new InputError("at must be epoch milliseconds or an ISO 8601 (a date, or a time with Z or an offset)");
   }

@@ -127,3 +127,21 @@ describe("binary content type", () => {
     expect((await c.post(json("a/c"), "")).body.accepted).toBe(1);
   });
 });
+
+describe("the at parameter", () => {
+  test("an offset whose + was not encoded means the same as the encoded one", async () => {
+    const c = client();
+    await c.post(json("a/b"));
+    for (const time of ["2026-03-10T14:20:00+00:00", "2026-03-10T16:20:00+02:00", "2026-03-10T16:20+02:00"]) {
+      const encoded = await c.get(`/stats?metric=a/b&window=hour&at=${time.replace("+", "%2B")}`);
+      expect(encoded.body).toMatchObject({ start: "2026-03-10T14:00:00.000Z", end: "2026-03-10T15:00:00.000Z", count: 1 });
+      expect(await c.get(`/stats?metric=a/b&window=hour&at=${time}`)).toEqual(encoded);
+    }
+  });
+
+  test("a space anywhere else is still rejected", async () => {
+    for (const at of ["2026-03-10 14:20", "2026-03-10T14:20:00 ", "2026-03-10T14:20:00  02:00", "2026-03-10 02:00", " 02:00"]) {
+      expect((await client().get(`/stats?metric=a/b&window=hour&at=${at}`)).status).toBe(400);
+    }
+  });
+});
