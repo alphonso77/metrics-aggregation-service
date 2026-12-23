@@ -62,6 +62,10 @@ export function validateBatch(batch: Batch): void {
 /** Accepts one sample object or an array: {"name", "value", "timestamp"}. */
 function decodeJson(body: Uint8Array): Batch {
   let parsed: unknown;
+  // No JSON starts with these bytes, and "not valid UTF-8" wouldn't say what to change.
+  if (body.length >= 4 && new DataView(body.buffer, body.byteOffset).getUint32(0, true) === MAGIC) {
+    throw new InputError(`body is a binary batch: send it with Content-Type: ${BINARY_CONTENT_TYPE}`);
+  }
   const text = decodeText(body);
   try {
     parsed = JSON.parse(text);

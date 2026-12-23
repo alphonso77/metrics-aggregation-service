@@ -48,10 +48,13 @@ function errorResponse(err: unknown): Response {
 }
 
 async function postSamples({ store, request }: Context) {
-  const binary = request.headers.get("content-type") === BINARY_CONTENT_TYPE;
+  const binary = mediaType(request.headers.get("content-type")) === BINARY_CONTENT_TYPE;
   const body = new Uint8Array(await request.arrayBuffer());
   return store.ingest(body, binary ? BINARY_FORMAT : JSON_FORMAT);
 }
+
+/** "Text/Plain; charset=utf-8" -> "text/plain". Case and parameters don't change what the body is. */
+const mediaType = (contentType: string | null) => contentType?.split(";", 1)[0].trim().toLowerCase();
 
 function getStats({ store, params, now }: Context) {
   const metric = params.get("metric");

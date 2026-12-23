@@ -103,3 +103,27 @@ describe("name depth", () => {
     expect((await c.get(`/stats?folder=${deep(MAX_NAME_DEPTH + 7)}&window=hour&at=${T}`)).body.sum).toBe(5);
   });
 });
+
+describe("binary content type", () => {
+  for (const type of ["Application/X-Metrics-Batch", "application/x-metrics-batch; charset=binary", " application/x-metrics-batch ;v=1"]) {
+    test(`a binary batch sent as "${type}" is accepted`, async () => {
+      const c = client();
+      expect(await c.post(binary("a/b"), type)).toMatchObject({ status: 200, body: { accepted: 1, duplicate: false } });
+      expect((await c.get(`/stats?metric=a/b&window=hour&at=${T}`)).body.count).toBe(1);
+    });
+  }
+
+  test("a binary batch sent without the binary content type is told which one to send", async () => {
+    for (const type of ["application/json", "application/octet-stream", "application/x-metrics-batch-v2"]) {
+      const res = await client().post(binary("a/b"), type);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toContain(`send it with Content-Type: ${BINARY_CONTENT_TYPE}`);
+    }
+  });
+
+  test("JSON is still read as JSON whatever its content type says", async () => {
+    const c = client();
+    expect((await c.post(json("a/b"), "text/plain; charset=utf-8")).body.accepted).toBe(1);
+    expect((await c.post(json("a/c"), "")).body.accepted).toBe(1);
+  });
+});
