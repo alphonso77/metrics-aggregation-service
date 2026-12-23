@@ -72,6 +72,8 @@ export class Store {
   private frozen: Frozen | undefined;
 
   private checkpointing = false;
+  /** The last attempt threw, whether or not it got as far as freezing the tables. */
+  private checkpointFailed = false;
   private maintaining = false;
   /** Set by close(). A job still running then must change nothing: the directory may have a new owner. */
   private closed = false;
@@ -130,7 +132,9 @@ export class Store {
 
   /** A checkpoint is still running and the tables that replaced its own are already twice the limit. */
   private isOverloaded(): boolean {
-    if (!this.frozen) return false;
+    // Or the last attempt failed, perhaps before it could swap the tables, and they are twice the
+    // limit. With neither, a burst between two checkpoints is let through.
+    if (!this.frozen && !this.checkpointFailed) return false;
     return this.active.nodeCount >= 2 * this.maxNodes || this.walBytes >= 2 * this.maxWalBytes;
   }
 
@@ -224,8 +228,12 @@ export class Store {
         segments: [...this.catalog.segments, ...segments],
       });
       this.frozen = undefined; // Same tick as the commit, so queries never see data twice.
+      this.checkpointFailed = false;
       this.stats.checkpoints++;
       this.catalog.deleteFiles(oldDedupe ? [...walFiles, oldDedupe] : walFiles);
+    } catch (err) {
+      this.checkpointFailed = true;
+      throw err;
     } finally {
       this.checkpointing = false;
     }

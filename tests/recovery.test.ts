@@ -1,14 +1,18 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { readdirSync, readFileSync, renameSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { METRIC } from "../src/aggregate.ts";
+import { FOLDER, METRIC } from "../src/aggregate.ts";
+import * as files from "../src/files.ts";
 import { runJob, type JobRunner } from "../src/jobs.ts";
 import { VERSION, type Manifest } from "../src/manifest.ts";
+import { OverloadedError } from "../src/store.ts";
 import { DAY_MS, HOUR_MS, windowStart } from "../src/window.ts";
 import { ingest, openStore, tempDir } from "./helpers.ts";
 
 const T = Date.parse("2026-03-10T14:20:00Z");
 const DAY = windowStart("day", T);
+
+afterEach(() => mock.restore()); // So a failing test's injected faults don't fail the tests after it.
 
 const readManifest = (dir: string): Manifest => JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
 const filesIn = (dir: string, pattern: RegExp) => readdirSync(dir).filter((f) => pattern.test(f)).sort();
@@ -49,6 +53,42 @@ describe("a file the manifest lists", () => {
     expect(() => openStore({ dir })).toThrow(`${dedupe} is missing`);
     renameSync(`${dedupe}.moved`, dedupe);
     expect(count(openStore({ dir }))).toBe(2);
+  });
+});
+
+describe("when a checkpoint can't even start", () => {
+  const metrics = (batch: number) => Array.from({ length: 100 }, (_, i) => ({ name: `a/m${batch}-${i}`, value: 1, timestamp: T }));
+
+  test("ingest is refused at twice the limit, and resumes once a checkpoint succeeds", async () => {
+    const dir = tempDir();
+    const store = openStore({ dir, maxNodes: 1000 });
+    const fsync = spyOn(files, "fsyncDirectory").mockImplementation(() => { // No new WAL can be opened.
+      if (filesIn(dir, /^wal-/).length > 1) throw new Error("EIO");
+    });
+    let accepted = 0;
+    const fill = async () => {
+      for (let batch = 0; batch < 100; batch++) {
+        ingest(store, metrics(batch));
+        accepted += 100;
+        if (store.checkpointDue()) await store.checkpoint().catch(() => {}); // As the server's timer does.
+      }
+    };
+    await expect(fill()).rejects.toBeInstanceOf(OverloadedError);
+    expect(store.status().memoryNodes).toBeLessThan(2 * 1000 + 200);
+    expect(() => ingest(store, metrics(-1))).toThrow(OverloadedError);
+    expect(store.aggregate("a", FOLDER, "day", DAY).count).toBe(accepted); // Still answering, and nothing lost.
+
+    fsync.mockRestore();
+    await store.checkpoint();
+    expect(ingest(store, metrics(-1)).accepted).toBe(100);
+    expect(store.aggregate("a", FOLDER, "day", DAY).count).toBe(accepted + 100);
+    expect(openStore({ dir }).aggregate("a", FOLDER, "day", DAY).count).toBe(accepted + 100);
+  });
+
+  test("a burst is still accepted when no checkpoint has failed", () => {
+    const store = openStore({ maxNodes: 1000 });
+    for (let batch = 0; batch < 50; batch++) ingest(store, metrics(batch));
+    expect(store.status().memoryNodes).toBeGreaterThan(2 * 1000);
   });
 });
 
