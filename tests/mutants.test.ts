@@ -189,6 +189,20 @@ interface Run {
 let over = false;
 const going = new Set<Bun.Subprocess>();
 
+/**
+ * Stops a run and every process it started. Killing only `bun test` would leave the helpers of
+ * tests/lock.test.ts alive for a minute, holding the run's output open. Each run is the leader of
+ * a process group of its own, so the group is what gets the signal.
+ */
+function stop(proc: Bun.Subprocess): void {
+  try {
+    process.kill(-proc.pid, "SIGKILL");
+  } catch {
+    proc.kill("SIGKILL"); // The group is already gone, or was never made.
+  }
+}
+process.on("exit", () => going.forEach(stop)); // They are detached, so nothing else would end them.
+
 /** Runs one test file in a copy of the project, with `mutant` applied if given. */
 async function runTests(file: string, only: string | undefined, mutant?: Mutant): Promise<Run> {
   if (over) return { found: 1, outcome: "ran nothing", output: "" };
@@ -210,14 +224,16 @@ async function runTests(file: string, only: string | undefined, mutant?: Mutant)
     const proc = Bun.spawn(["bun", "test", file, "--timeout", "60000", ...(only ? ["-t", only] : [])], {
       cwd: copy, stdout: "pipe", stderr: "pipe",
       env: { ...process.env, TMPDIR: tmp, NO_COLOR: "1", FORCE_COLOR: "0" }, // Plain output, to read below.
-      timeout: 240_000, killSignal: "SIGKILL",
+      detached: true, // A process group of its own: see stop().
     });
     going.add(proc);
-    proc.exited.then(() => going.delete(proc));
+    let stopped = false;
+    const tooLong = setTimeout(() => (stopped = true, stop(proc)), 240_000);
+    proc.exited.then(() => (clearTimeout(tooLong), going.delete(proc)));
     const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
     const output = out + err;
     const count = (what: string) => Number(new RegExp(`^\\s*(\\d+) ${what}$`, "m").exec(output)?.[1] ?? 0);
-    const outcome = /timed out after \d+ms/.test(output) || proc.signalCode ? "timed out"
+    const outcome = /timed out after \d+ms/.test(output) || stopped || proc.signalCode ? "timed out"
       : /^\(fail\) /m.test(output) ? "failed" // A test, not the run: a mutant that broke loading would prove nothing.
       : code === 0 && count("pass") > 0 ? "passed" : "ran nothing";
     return { found, outcome, output };
@@ -261,7 +277,7 @@ describe("the tests notice when", () => {
   // or going. Stop them, and wait until each has removed its copy.
   afterAll(async () => {
     over = true;
-    for (const proc of going) proc.kill("SIGKILL");
+    going.forEach(stop);
     await Promise.allSettled([...mutated.values()].flat().concat([...unchanged.values()]));
   }, 60_000);
 

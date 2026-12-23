@@ -74,8 +74,12 @@ const mocks = [
   }),
   spyOn(console, "warn").mockImplementation(() => {}), // Torn log tails and hot windows, as expected here.
 ];
-/** Not expected: the store reports here what it could not handle, such as a log damaged after it was written. */
-const errors = spyOn(console, "error").mockImplementation(() => {});
+/**
+ * Not expected: the store reports here what it could not handle, such as a log damaged after it was
+ * written. Still printed, so that the report is there to read when a seed fails before its last line.
+ */
+const printError = console.error;
+const errors = spyOn(console, "error").mockImplementation((...args) => printError(...args));
 mocks.push(errors);
 afterAll(() => {
   for (const mock of mocks) mock.mockRestore();
