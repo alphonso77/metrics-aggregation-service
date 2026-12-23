@@ -54,7 +54,7 @@ One decision reversed during the session: retries were first to be accepted and 
 
 ## Known limits
 
-- **The directory lock** covers servers on one host, including containers sharing a volume. It does not cover network file systems, a directory shared between hosts, someone deleting `directory.lock` while a server runs, or a server older than this lock started beside a newer one.
+- **The directory lock** covers servers on one host, including containers sharing a volume. It does not cover network file systems, a directory shared between hosts, or someone deleting `directory.lock` while a server runs.
 - **A damaged log file.** If a log file is damaged while the server is running, the next checkpoint notices, logs the file and is written from memory, so nothing is lost. After a restart, a damaged file is replayed only up to the damage, with a warning. Damage to a record's 24-byte header, which the checksum doesn't cover, can instead stop the server from starting.
 - **Deep names.** One 32-level name across 10,000 hours still creates about 320,000 nodes from a 200 KB batch.
 
