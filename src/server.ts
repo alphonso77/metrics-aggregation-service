@@ -1,20 +1,13 @@
 /** Entry point: reads the settings, then runs the HTTP server and the background jobs. */
 import { createHandler } from "./http.ts";
 import { lockDirectory } from "./lock.ts";
+import { readSettings } from "./settings.ts";
 import { Store } from "./store.ts";
 import { createWorkerRunner } from "./worker-pool.ts";
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const TICK_MS = 1000;
 const RETRY_DELAY_MS = 30_000;
-
-function envNumber(name: string): number | undefined {
-  const text = process.env[name];
-  if (text === undefined) return undefined;
-  const value = Number(text);
-  if (!Number.isFinite(value) || value < 0) throw new Error(`${name} must be a non-negative number`);
-  return value;
-}
 
 const report = (what: string) => (err: unknown) => console.error(`${what} failed, will retry:`, err);
 
@@ -30,27 +23,28 @@ function withBackoff(what: string, run: () => Promise<void>): () => void {
   };
 }
 
-const dir = process.env.DATA_DIR ?? "data";
-const unlock = lockDirectory(dir);
+const settings = readSettings(process.env); // First, so a bad setting stops the start before anything is touched.
+const unlock = lockDirectory(settings.dataDir);
 const store = new Store({
-  dir,
+  dir: settings.dataDir,
   runJob: createWorkerRunner(),
-  maxWalBytes: envNumber("MAX_WAL_BYTES"),
-  maxNodes: envNumber("MAX_NODES"),
-  hotFiles: envNumber("HOT_FILES"),
-  hotQueries: envNumber("HOT_QUERIES"),
-  wal: process.env.WAL !== "off",
+  maxWalBytes: settings.maxWalBytes,
+  maxNodes: settings.maxNodes,
+  maxDedupeHashes: settings.maxDedupeHashes,
+  hotFiles: settings.hotFiles,
+  hotQueries: settings.hotQueries,
+  wal: settings.wal,
 });
 const server = Bun.serve({
-  port: envNumber("PORT") ?? 3000,
-  hostname: process.env.HOST ?? "127.0.0.1",
+  port: settings.port,
+  hostname: settings.host,
   maxRequestBodySize: MAX_BODY_BYTES,
   fetch: createHandler(store),
 });
 
 const checkpoint = withBackoff("checkpoint", () => store.checkpoint());
 const maintain = withBackoff("compaction", () => store.maintain());
-setInterval(() => store.sync().catch(report("WAL sync")), envNumber("WAL_SYNC_MS") ?? 1000);
+setInterval(() => store.sync().catch(report("WAL sync")), settings.walSyncMs);
 setInterval(() => {
   if (store.checkpointDue()) checkpoint();
   maintain();
